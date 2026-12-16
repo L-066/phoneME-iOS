@@ -1,0 +1,99 @@
+name: Build phoneME HD IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      canvas_scale:
+        description: "Canvas supersampling factor (1 = stock 1x, 2 = HD default, 3 = sharper but slower)"
+        required: false
+        default: "2"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          sw_vers
+          df -h /
+
+      - name: Ensure ripgrep
+        run: command -v rg >/dev/null || brew install ripgrep
+
+      - name: Apply canvas scale from workflow input
+        run: |
+          sed -i '' "s/^#define PHONEME_CANVAS_SCALE .*/#define PHONEME_CANVAS_SCALE ${{ inputs.canvas_scale }}/" \
+            Core/include/phoneme/graphics/CanvasScale.hpp
+          grep PHONEME_CANVAS_SCALE Core/include/phoneme/graphics/CanvasScale.hpp
+
+      - name: Cache Core build objects
+        uses: actions/cache@v4
+        with:
+          path: build/core
+          key: core-${{ runner.os }}-s${{ inputs.canvas_scale }}-${{ hashFiles('Core/src/**/*.cpp', 'Core/include/**/*.hpp', 'Core/include/**/*.h', 'Core/Tools/**') }}
+          restore-keys: |
+            core-${{ runner.os }}-s${{ inputs.canvas_scale }}-
+
+      - name: Build C++ Core (arm64, iOS 15+)
+        env:
+          PHONEME_CORE_BUILD_DIR: ${{ github.workspace }}/build/core
+          PHONEME_CORE_OUTPUT: ${{ github.workspace }}/Core/libphoneMECore.a
+          PHONEME_APPLE_SDK: iphoneos
+          IOS_DEPLOYMENT_TARGET: "15.0"
+          PHONEME_ENABLE_DECODED_EXECUTION: "1"
+        run: |
+          set -o pipefail
+          bash Core/Tools/build-iphoneos.sh 2>&1 | tee build/core.log | tail -30
+
+      - name: Build Xcode app (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project phoneME.xcodeproj \
+            -scheme phoneME \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/xcode \
+            PHONEME_SKIP_CORE_REBUILD=1 \
+            CODE_SIGNING_ALLOWED=NO \
+            build 2>&1 | tee build/xcodebuild.log | grep -E "(error:|BUILD SUCCEEDED|BUILD FAILED|\*\* BUILD)" | tail -60
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/xcode/Build/Products/Release-iphoneos/phoneME.app"
+          test -d "$APP"
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          PLIST="out/Payload/phoneME.app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.3.10-hd${{ inputs.canvas_scale }}" "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Delete :PhoneMETrollStoreJIT" "$PLIST" >/dev/null 2>&1 || true
+          /usr/libexec/PlistBuddy -c "Add :PhoneMETrollStoreJIT bool true" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Delete :PhoneMEInterpreterOnly" "$PLIST" >/dev/null 2>&1 || true
+          /usr/libexec/PlistBuddy -c "Add :PhoneMEInterpreterOnly bool false" "$PLIST"
+          (cd out && zip -qry "../phoneME-hd-s${{ inputs.canvas_scale }}.ipa" Payload)
+          ls -lh phoneME-hd-s${{ inputs.canvas_scale }}.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: phoneME-hd-s${{ inputs.canvas_scale }}
+          path: phoneME-hd-s${{ inputs.canvas_scale }}.ipa
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_id }}
+          path: build/*.log

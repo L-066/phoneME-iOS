@@ -51,12 +51,22 @@ jobs:
           IOS_DEPLOYMENT_TARGET: "15.0"
           PHONEME_ENABLE_DECODED_EXECUTION: "1"
         run: |
-          set -o pipefail
-          bash Core/Tools/build-iphoneos.sh 2>&1 | tee build/core.log | tail -30
+          mkdir -p build
+          set +e
+          bash Core/Tools/build-iphoneos.sh > build/core.log 2>&1
+          status=$?
+          set -e
+          tail -30 build/core.log
+          if [ $status -ne 0 ]; then
+            echo "=== compile errors ==="
+            grep -nE "error:" build/core.log | head -40
+            exit $status
+          fi
 
       - name: Build Xcode app (unsigned)
         run: |
-          set -o pipefail
+          mkdir -p build
+          set +e
           xcodebuild \
             -project phoneME.xcodeproj \
             -scheme phoneME \
@@ -66,7 +76,15 @@ jobs:
             -derivedDataPath build/xcode \
             PHONEME_SKIP_CORE_REBUILD=1 \
             CODE_SIGNING_ALLOWED=NO \
-            build 2>&1 | tee build/xcodebuild.log | grep -E "(error:|BUILD SUCCEEDED|BUILD FAILED|\*\* BUILD)" | tail -60
+            build > build/xcodebuild.log 2>&1
+          status=$?
+          set -e
+          grep -nE "(error:|BUILD SUCCEEDED|BUILD FAILED|\*\* BUILD)" build/xcodebuild.log | tail -60
+          if [ $status -ne 0 ]; then
+            echo "=== tail ==="
+            tail -40 build/xcodebuild.log
+            exit $status
+          fi
 
       - name: Package unsigned IPA
         run: |

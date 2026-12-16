@@ -1215,6 +1215,20 @@ Status draw_image(Image& target,
         ? 0U
         : static_cast<usize>(first_source_y) * blit_source_scale;
     const usize target_scale = static_cast<usize>(target.pixel_scale());
+    // When the source already carries the same supersampling as the target
+    // (game-created offscreen buffers), copy device pixels 1:1 instead of
+    // sampling one logical pixel and stretching it again: the offscreen text
+    // is rendered at N x resolution and must keep that detail.
+    const bool same_pixel_scale =
+        !needs_snapshot && source.pixel_scale() == target.pixel_scale();
+    const usize blit_source_step = same_pixel_scale ? 1U : blit_source_scale;
+    const usize blit_target_step = same_pixel_scale ? 1U : target_scale;
+    const usize blit_width = same_pixel_scale
+        ? visible_width * target_scale
+        : visible_width;
+    const usize blit_height = same_pixel_scale
+        ? static_cast<usize>(visible.height) * target_scale
+        : static_cast<usize>(visible.height);
     const bool changed = [&]() noexcept {
         switch (alpha_kind) {
         case ImageAlphaKind::opaque:
@@ -1224,8 +1238,8 @@ Status draw_image(Image& target,
                 static_cast<usize>(visible.x) * target_scale,
                 static_cast<usize>(visible.y) * target_scale,
                 blit_source_x, blit_source_y,
-                visible_width, static_cast<usize>(visible.height),
-                blit_source_scale, target_scale);
+                blit_width, blit_height,
+                blit_source_step, blit_target_step);
         case ImageAlphaKind::binary:
             return blit_linear_pixels<ImageAlphaKind::binary>(
                 target_pixels, target_stride,
@@ -1233,8 +1247,8 @@ Status draw_image(Image& target,
                 static_cast<usize>(visible.x) * target_scale,
                 static_cast<usize>(visible.y) * target_scale,
                 blit_source_x, blit_source_y,
-                visible_width, static_cast<usize>(visible.height),
-                blit_source_scale, target_scale);
+                blit_width, blit_height,
+                blit_source_step, blit_target_step);
         case ImageAlphaKind::translucent:
             return blit_linear_pixels<ImageAlphaKind::translucent>(
                 target_pixels, target_stride,
@@ -1242,8 +1256,8 @@ Status draw_image(Image& target,
                 static_cast<usize>(visible.x) * target_scale,
                 static_cast<usize>(visible.y) * target_scale,
                 blit_source_x, blit_source_y,
-                visible_width, static_cast<usize>(visible.height),
-                blit_source_scale, target_scale);
+                blit_width, blit_height,
+                blit_source_step, blit_target_step);
         }
         return false;
     }();
@@ -1367,6 +1381,18 @@ Status draw_region(Image& target,
             (static_cast<usize>(source_y) +
              static_cast<usize>(static_cast<i64>(visible.y) - placement.y)) *
             static_cast<usize>(region_source_scale);
+        const bool same_pixel_scale =
+            source.pixel_scale() == target.pixel_scale();
+        const usize region_source_step =
+            same_pixel_scale ? 1U
+                             : static_cast<usize>(region_source_scale);
+        const usize region_target_step = same_pixel_scale ? 1U : target_scale;
+        const usize region_blit_width = same_pixel_scale
+            ? static_cast<usize>(visible.width) * target_scale
+            : static_cast<usize>(visible.width);
+        const usize region_blit_height = same_pixel_scale
+            ? static_cast<usize>(visible.height) * target_scale
+            : static_cast<usize>(visible.height);
         const bool changed = [&]() noexcept {
             switch (alpha_kind) {
             case ImageAlphaKind::opaque:
@@ -1377,9 +1403,8 @@ Status draw_region(Image& target,
                     static_cast<usize>(visible.x) * target_scale,
                     static_cast<usize>(visible.y) * target_scale,
                     visible_source_x, visible_source_y,
-                    static_cast<usize>(visible.width),
-                    static_cast<usize>(visible.height),
-                    static_cast<usize>(region_source_scale), target_scale);
+                    region_blit_width, region_blit_height,
+                    region_source_step, region_target_step);
             case ImageAlphaKind::binary:
                 return blit_linear_pixels<ImageAlphaKind::binary>(
                     target_pixels, target_stride,
@@ -1388,9 +1413,8 @@ Status draw_region(Image& target,
                     static_cast<usize>(visible.x) * target_scale,
                     static_cast<usize>(visible.y) * target_scale,
                     visible_source_x, visible_source_y,
-                    static_cast<usize>(visible.width),
-                    static_cast<usize>(visible.height),
-                    static_cast<usize>(region_source_scale), target_scale);
+                    region_blit_width, region_blit_height,
+                    region_source_step, region_target_step);
             case ImageAlphaKind::translucent:
                 return blit_linear_pixels<ImageAlphaKind::translucent>(
                     target_pixels, target_stride,
@@ -1399,9 +1423,8 @@ Status draw_region(Image& target,
                     static_cast<usize>(visible.x) * target_scale,
                     static_cast<usize>(visible.y) * target_scale,
                     visible_source_x, visible_source_y,
-                    static_cast<usize>(visible.width),
-                    static_cast<usize>(visible.height),
-                    static_cast<usize>(region_source_scale), target_scale);
+                    region_blit_width, region_blit_height,
+                    region_source_step, region_target_step);
             }
             return false;
         }();

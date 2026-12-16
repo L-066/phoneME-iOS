@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "phoneme/graphics/Color.hpp"
+#include "phoneme/graphics/CanvasScale.hpp"
 #include "phoneme/graphics/Graphics.hpp"
 #include "phoneme/graphics/Image.hpp"
 #include "phoneme/runtime/CanvasRuntime.hpp"
@@ -33,6 +34,16 @@
 #endif
 
 namespace phoneme::runtime {
+
+namespace {
+
+[[nodiscard]] constexpr Dimensions device_dimensions(
+    Dimensions logical) noexcept {
+    return Dimensions {.width = logical.width * canvas_pixel_scale,
+                       .height = logical.height * canvas_pixel_scale};
+}
+
+} // namespace
 
 struct UiTranslationReplayState final {
     std::mutex mutex;
@@ -501,8 +512,8 @@ private:
 
     auto target = machine.graphics().image(image_object->bits);
     if (!target) return std::unexpected(target.error());
-    if ((*target)->width() != dimensions.width ||
-        (*target)->height() != dimensions.height) {
+    if ((*target)->logical_width() != dimensions.width ||
+        (*target)->logical_height() != dimensions.height) {
         return fail(ErrorCode::invalid_state,
                     "cached Canvas graphics dimensions changed");
     }
@@ -550,8 +561,12 @@ private:
         (void)persistent_cache->release();
     }
 
-    auto image = graphics::Image::create_mutable(dimensions.width,
-                                                  dimensions.height);
+    auto image = canvas_pixel_scale > 1
+        ? graphics::Image::create_mutable_scaled(dimensions.width,
+                                                  dimensions.height,
+                                                  canvas_pixel_scale)
+        : graphics::Image::create_mutable(dimensions.width,
+                                          dimensions.height);
     if (!image) return std::unexpected(image.error());
 
     auto image_root = machine.allocate_pinned_instance(
@@ -2105,7 +2120,7 @@ Status Runtime::start_midlet(SuiteId suite_id,
     }
     if (launch_signal != vm::MidletSignal::destroyed) {
         application_vm->machine.scheduler().set_host_foreground(true);
-        auto resized = framebuffer_.resize(dimensions);
+        auto resized = framebuffer_.resize(device_dimensions(dimensions));
         if (!resized) return fail_start(resized.error());
         auto foregrounded = application_vm->canvas.set_host_foreground(true);
         if (!foregrounded) return fail_start(foregrounded.error());
@@ -2348,7 +2363,7 @@ Status Runtime::set_foreground(AppId app_id, Dimensions dimensions) {
     if (!canvas_resized) {
         return finish_failure(canvas_resized.error(), false);
     }
-    auto resized = framebuffer_.resize(dimensions);
+    auto resized = framebuffer_.resize(device_dimensions(dimensions));
     if (!resized) return finish_failure(resized.error(), false);
     auto foregrounded = target_vm->canvas.set_host_foreground(true);
     if (!foregrounded) return finish_failure(foregrounded.error(), false);
@@ -3127,6 +3142,11 @@ void Runtime::send_key(i32 key_code, bool pressed) {
 }
 
 void Runtime::send_pointer(i32 x, i32 y, i32 action) {
+    if constexpr (canvas_pixel_scale > 1) {
+        // The host sends device pixel coordinates; MIDP expects logical ones.
+        x /= canvas_pixel_scale;
+        y /= canvas_pixel_scale;
+    }
     {
         std::unique_lock lock(mutex_);
         if (!running_ || suspended_) return;

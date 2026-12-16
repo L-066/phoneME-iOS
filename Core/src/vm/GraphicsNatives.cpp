@@ -1012,8 +1012,8 @@ template <typename Arguments>
     const i64 source_y = static_cast<i64>(*y) +
                          bound->context->translate_y;
     if (source_x < 0 || source_y < 0 ||
-        source_x + *width > bound->target->width() ||
-        source_y + *height > bound->target->height()) {
+        source_x + *width > bound->target->logical_width() ||
+        source_y + *height > bound->target->logical_height()) {
         return fail_java("java/lang/IllegalArgumentException",
                          std::string(operation) +
                              " source rectangle is outside the surface");
@@ -1131,8 +1131,8 @@ template <typename Arguments>
     const i64 source_y = static_cast<i64>(*y) +
                          bound->context->translate_y;
     if (source_x < 0 || source_y < 0 ||
-        source_x + *width > bound->target->width() ||
-        source_y + *height > bound->target->height()) {
+        source_x + *width > bound->target->logical_width() ||
+        source_y + *height > bound->target->logical_height()) {
         return fail_java("java/lang/IllegalArgumentException",
                          std::string(operation) +
                              " source rectangle is outside the surface");
@@ -1323,8 +1323,8 @@ template <typename Arguments>
             .graphics_id = bound->graphics_id,
             .target_image_id = bound->context->target_key,
             .source_image_id = source_reference->bits,
-            .source_width = (*source)->width(),
-            .source_height = (*source)->height(),
+            .source_width = (*source)->logical_width(),
+            .source_height = (*source)->logical_height(),
             .transform = static_cast<i32>(graphics::Transform::none),
             .destination_x = *x,
             .destination_y = *y,
@@ -2414,7 +2414,7 @@ void register_graphics_natives(NativeMethodRegistry& registry) {
             if (!transform) return std::unexpected(transform.error());
             return status_result(graphics::draw_region(
                 *bound->target, *bound->context, **source,
-                0, 0, (*source)->width(), (*source)->height(),
+                0, 0, (*source)->logical_width(), (*source)->logical_height(),
                 *transform, *x, *y, *anchor));
         });
 

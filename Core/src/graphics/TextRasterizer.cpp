@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "PhoneMEFontData.hpp"
+#include "phoneme/graphics/CanvasScale.hpp"
 #include "phoneme/graphics/Graphics.hpp"
 #include "phoneme/vm/PerformanceCounters.hpp"
 
@@ -376,18 +377,21 @@ struct PhoneMEFontBin final {
         return fail(ErrorCode::internal_error,
                     "text fallback mask dimensions are invalid");
     }
+    // destination_left/top and the mask itself are device pixels; clip stays
+    // in logical LCDUI coordinates and is expanded to device pixels here.
+    const i64 scale = target.pixel_scale();
     const Rect target_clip = intersect(clip, target_bounds(target));
     const i64 mask_height = static_cast<i64>(mask.size()) /
                             static_cast<i64>(mask_width);
-    const i64 clip_right = static_cast<i64>(target_clip.x) +
-                           target_clip.width;
-    const i64 clip_bottom = static_cast<i64>(target_clip.y) +
-                            target_clip.height;
-    const i64 visible_left = std::max<i64>(target_clip.x, destination_left);
+    const i64 clip_left = static_cast<i64>(target_clip.x) * scale;
+    const i64 clip_top = static_cast<i64>(target_clip.y) * scale;
+    const i64 clip_right = clip_left + static_cast<i64>(target_clip.width) * scale;
+    const i64 clip_bottom = clip_top + static_cast<i64>(target_clip.height) * scale;
+    const i64 visible_left = std::max<i64>(clip_left, destination_left);
     const i64 visible_right =
         std::min<i64>(clip_right,
                       destination_left + static_cast<i64>(mask_width));
-    const i64 visible_top = std::max<i64>(target_clip.y, destination_top);
+    const i64 visible_top = std::max<i64>(clip_top, destination_top);
     const i64 visible_bottom =
         std::min<i64>(clip_bottom, destination_top + mask_height);
     if (visible_right <= visible_left || visible_bottom <= visible_top) {
@@ -471,16 +475,20 @@ constexpr i32 kCoreTextMaskCacheMaximumWidth = 2'048;
 
 struct CoreTextMaskKey final {
     i32 font_key {0};
+    i32 pixel_scale {1};
     std::u32string text;
 
     [[nodiscard]] bool operator==(const CoreTextMaskKey& other) const noexcept {
-        return font_key == other.font_key && text == other.text;
+        return font_key == other.font_key &&
+               pixel_scale == other.pixel_scale && text == other.text;
     }
 };
 
 struct CoreTextMaskKeyHash final {
     [[nodiscard]] usize operator()(const CoreTextMaskKey& key) const noexcept {
         usize hash = static_cast<usize>(static_cast<u32>(key.font_key)) +
+                     static_cast<usize>(static_cast<u32>(key.pixel_scale)) *
+                         0x85EBCA6BU +
                      0x9E3779B9U;
         for (char32_t character : key.text) {
             hash ^= static_cast<usize>(character) + 0x9E3779B9U +
@@ -512,10 +520,12 @@ struct CoreTextMaskCache final {
 
 [[nodiscard]] std::shared_ptr<const CachedCoreTextMask>
 cached_core_text_mask(const Font& font,
-                      std::span<const char32_t> text) {
+                      std::span<const char32_t> text,
+                      i32 pixel_scale) {
     if (text.size() > kCoreTextMaskCacheMaximumCodePoints) return {};
     CoreTextMaskKey key {
         .font_key = font_cache_key(font),
+        .pixel_scale = pixel_scale,
         .text = std::u32string(text.begin(), text.end()),
     };
     auto& cache = core_text_mask_cache();
@@ -531,7 +541,8 @@ cached_core_text_mask(const Font& font,
 
 void cache_core_text_mask(const Font& font,
                           std::span<const char32_t> text,
-                          std::shared_ptr<const CachedCoreTextMask> value) {
+                          std::shared_ptr<const CachedCoreTextMask> value,
+                          i32 pixel_scale) {
     if (!value || text.size() > kCoreTextMaskCacheMaximumCodePoints ||
         value->width > kCoreTextMaskCacheMaximumWidth ||
         value->mask.size() > kCoreTextMaskCacheMaximumBytes) {
@@ -539,6 +550,7 @@ void cache_core_text_mask(const Font& font,
     }
     CoreTextMaskKey key {
         .font_key = font_cache_key(font),
+        .pixel_scale = pixel_scale,
         .text = std::u32string(text.begin(), text.end()),
     };
     auto& cache = core_text_mask_cache();
@@ -568,16 +580,19 @@ void cache_core_text_mask(const Font& font,
 }
 
 [[nodiscard]] std::shared_ptr<const CachedFont> create_font(
-    const Font& font) {
+    const Font& font,
+    i32 pixel_scale) {
     const CTFontUIFontType font_type =
         font.face() == static_cast<i32>(FontFace::monospace)
         ? kCTFontUIFontUserFixedPitch
         : kCTFontUIFontSystem;
+    const CGFloat point_size =
+        kCoreTextFallbackPointSize * static_cast<CGFloat>(pixel_scale);
     CTFontRef base = CTFontCreateUIFontForLanguage(
-        font_type, kCoreTextFallbackPointSize, nullptr);
+        font_type, point_size, nullptr);
     if (base == nullptr) {
         base = CTFontCreateWithName(CFSTR("Helvetica"),
-                                    kCoreTextFallbackPointSize,
+                                    point_size,
                                     nullptr);
     }
     if (base == nullptr) {
@@ -594,7 +609,7 @@ void cache_core_text_mask(const Font& font,
     if (traits != 0U) {
         CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(
             base,
-            kCoreTextFallbackPointSize,
+            point_size,
             nullptr,
             traits,
             traits);
@@ -607,17 +622,18 @@ void cache_core_text_mask(const Font& font,
 }
 
 [[nodiscard]] std::shared_ptr<const CachedFont> cached_font(
-    const Font& font) {
+    const Font& font,
+    i32 pixel_scale) {
     static std::mutex mutex;
     static std::unordered_map<i32, std::shared_ptr<const CachedFont>> cache;
 
-    const i32 key = font_cache_key(font);
+    const i32 key = font_cache_key(font) | (pixel_scale << 16);
     std::scoped_lock lock(mutex);
     const auto iterator = cache.find(key);
     if (iterator != cache.end()) {
         return iterator->second;
     }
-    auto created = create_font(font);
+    auto created = create_font(font, pixel_scale);
     if (created) {
         cache.emplace(key, created);
     }
@@ -758,7 +774,7 @@ void cache_core_text_mask(const Font& font,
 [[nodiscard]] std::optional<i32> core_text_width(
     const Font& font,
     std::span<const char32_t> text) noexcept {
-    auto resource = cached_font(font);
+    auto resource = cached_font(font, 1);
     if (!resource) {
         return std::nullopt;
     }
@@ -786,19 +802,20 @@ void cache_core_text_mask(const Font& font,
     i32 top,
     Pixel color,
     const Rect& clip) {
-    auto resource = cached_font(font);
+    const i32 scale = target.pixel_scale();
+    auto resource = cached_font(font, scale);
     if (!resource) {
         return fail(ErrorCode::unsupported_feature,
                     "CoreText fallback font could not be created");
     }
-    if (auto cached = cached_core_text_mask(font, text)) {
+    const i32 padding = kCoreTextFallbackPadding * scale;
+    if (auto cached = cached_core_text_mask(font, text, scale)) {
         return composite_text_mask(
             target,
             cached->mask,
             cached->width,
-            static_cast<i64>(x) + cached->minimum_x -
-                kCoreTextFallbackPadding,
-            top,
+            static_cast<i64>(x) * scale + cached->minimum_x - padding,
+            static_cast<i64>(top) * scale,
             color,
             clip);
     }
@@ -841,7 +858,7 @@ void cache_core_text_mask(const Font& font,
 
     const i64 full_mask_width =
         static_cast<i64>(maximum_x) - minimum_x +
-        kCoreTextFallbackPadding * 2LL;
+        static_cast<i64>(padding) * 2LL;
     if (full_mask_width <= 0 ||
         full_mask_width > static_cast<i64>(std::numeric_limits<i32>::max())) {
         CFRelease(line);
@@ -849,13 +866,14 @@ void cache_core_text_mask(const Font& font,
                     "CoreText fallback mask width overflows");
     }
 
+    const i32 mask_height = kPhoneMEFontHeight * scale;
     const bool cacheable_mask =
         text.size() <= kCoreTextMaskCacheMaximumCodePoints &&
         full_mask_width <= kCoreTextMaskCacheMaximumWidth;
     if (cacheable_mask) {
         const i32 mask_width = static_cast<i32>(full_mask_width);
         const usize width_value = static_cast<usize>(mask_width);
-        constexpr usize height_value = static_cast<usize>(kPhoneMEFontHeight);
+        const usize height_value = static_cast<usize>(mask_height);
         if (width_value <= std::numeric_limits<usize>::max() / height_value) {
             auto cached = std::make_shared<CachedCoreTextMask>();
             cached->minimum_x = minimum_x;
@@ -881,20 +899,19 @@ void cache_core_text_mask(const Font& font,
                     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
                     CGContextSetTextPosition(
                         context,
+                        static_cast<CGFloat>(padding - minimum_x),
                         static_cast<CGFloat>(
-                            kCoreTextFallbackPadding - minimum_x),
-                        kCoreTextFallbackBaselineFromBottom);
+                            kCoreTextFallbackBaselineFromBottom * scale));
                     CTLineDraw(line, context);
                     CGContextRelease(context);
                     CFRelease(line);
-                    cache_core_text_mask(font, text, cached);
+                    cache_core_text_mask(font, text, cached, scale);
                     return composite_text_mask(
                         target,
                         cached->mask,
                         cached->width,
-                        static_cast<i64>(x) + minimum_x -
-                            kCoreTextFallbackPadding,
-                        top,
+                        static_cast<i64>(x) * scale + minimum_x - padding,
+                        static_cast<i64>(top) * scale,
                         color,
                         clip);
                 }
@@ -903,18 +920,19 @@ void cache_core_text_mask(const Font& font,
     }
 
     const Rect target_clip = intersect(clip, target_bounds(target));
-    const i64 full_left = static_cast<i64>(x) + minimum_x -
-                          kCoreTextFallbackPadding;
+    const i64 clip_left = static_cast<i64>(target_clip.x) * scale;
+    const i64 clip_top = static_cast<i64>(target_clip.y) * scale;
+    const i64 clip_right =
+        clip_left + static_cast<i64>(target_clip.width) * scale;
+    const i64 clip_bottom =
+        clip_top + static_cast<i64>(target_clip.height) * scale;
+    const i64 full_left = static_cast<i64>(x) * scale + minimum_x - padding;
     const i64 full_right = full_left + full_mask_width;
-    const i64 full_top = top;
-    const i64 full_bottom = full_top + kPhoneMEFontHeight;
-    const i64 clip_right = static_cast<i64>(target_clip.x) +
-                           target_clip.width;
-    const i64 clip_bottom = static_cast<i64>(target_clip.y) +
-                            target_clip.height;
-    const i64 visible_left = std::max<i64>(target_clip.x, full_left);
+    const i64 full_top = static_cast<i64>(top) * scale;
+    const i64 full_bottom = full_top + mask_height;
+    const i64 visible_left = std::max<i64>(clip_left, full_left);
     const i64 visible_right = std::min<i64>(clip_right, full_right);
-    const i64 visible_top = std::max<i64>(target_clip.y, full_top);
+    const i64 visible_top = std::max<i64>(clip_top, full_top);
     const i64 visible_bottom = std::min<i64>(clip_bottom, full_bottom);
     if (visible_right <= visible_left || visible_bottom <= visible_top) {
         CFRelease(line);
@@ -923,7 +941,7 @@ void cache_core_text_mask(const Font& font,
 
     const i32 mask_width = static_cast<i32>(visible_right - visible_left);
     const usize width_value = static_cast<usize>(mask_width);
-    constexpr usize height_value = static_cast<usize>(kPhoneMEFontHeight);
+    const usize height_value = static_cast<usize>(mask_height);
     if (width_value > std::numeric_limits<usize>::max() / height_value) {
         CFRelease(line);
         return fail(ErrorCode::overflow,
@@ -960,9 +978,10 @@ void cache_core_text_mask(const Font& font,
     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
     CGContextSetTextPosition(
         context,
-        static_cast<CGFloat>(kCoreTextFallbackPadding - minimum_x) -
+        static_cast<CGFloat>(padding - minimum_x) -
             static_cast<CGFloat>(source_x_offset),
-        kCoreTextFallbackBaselineFromBottom);
+        static_cast<CGFloat>(
+            kCoreTextFallbackBaselineFromBottom * scale));
     CTLineDraw(line, context);
     CGContextRelease(context);
     CFRelease(line);
@@ -971,7 +990,7 @@ void cache_core_text_mask(const Font& font,
                                mask,
                                mask_width,
                                visible_left,
-                               top,
+                               full_top,
                                color,
                                clip);
 }
@@ -1203,13 +1222,14 @@ constexpr i32 kWebFontBaseline = kPhoneMEFontAscent;
     i64 total_width = 0;
     usize run_start = 0U;
     while (run_start < text.size()) {
-        const bool use_bitmap =
+        const bool use_bitmap = canvas_pixel_scale == 1 &&
             lookup_glyph(phone_me_font(), text[run_start]) !=
             kInvalidGlyphIndex;
         usize run_end = run_start + 1U;
         while (run_end < text.size() &&
-               (lookup_glyph(phone_me_font(), text[run_end]) !=
-                kInvalidGlyphIndex) == use_bitmap) {
+               (canvas_pixel_scale == 1 &&
+                lookup_glyph(phone_me_font(), text[run_end]) !=
+                    kInvalidGlyphIndex) == use_bitmap) {
             ++run_end;
         }
 
@@ -1237,13 +1257,14 @@ constexpr i32 kWebFontBaseline = kPhoneMEFontAscent;
     i64 pen_x = x;
     usize run_start = 0U;
     while (run_start < text.size()) {
-        const bool use_bitmap =
+        const bool use_bitmap = canvas_pixel_scale == 1 &&
             lookup_glyph(phone_me_font(), text[run_start]) !=
             kInvalidGlyphIndex;
         usize run_end = run_start + 1U;
         while (run_end < text.size() &&
-               (lookup_glyph(phone_me_font(), text[run_end]) !=
-                kInvalidGlyphIndex) == use_bitmap) {
+               (canvas_pixel_scale == 1 &&
+                lookup_glyph(phone_me_font(), text[run_end]) !=
+                    kInvalidGlyphIndex) == use_bitmap) {
             ++run_end;
         }
 

@@ -1,0 +1,1412 @@
+--- a/Core/include/phoneme/graphics/Image.hpp
++++ b/Core/include/phoneme/graphics/Image.hpp
+@@ -44,6 +44,13 @@
+ class Image final {
+ public:
+     static constexpr usize kMaximumDirtyRegions = 8U;
++    // Device-space supersampling: width()/height() are device pixels while
++    // every coordinate passed to set_pixel()/pixel() stays in logical LCDUI
++    // units.  A logical pixel maps to a pixel_scale() x pixel_scale() block.
++    [[nodiscard]] static Result<Image> create_mutable_scaled(
++        i32 logical_width,
++        i32 logical_height,
++        i32 pixel_scale);
+     [[nodiscard]] static Result<Image> create_mutable(i32 width,
+                                                        i32 height);
+     [[nodiscard]] static Result<Image> create_mutable_argb(i32 width,
+@@ -67,6 +74,13 @@
+ 
+     [[nodiscard]] i32 width() const noexcept { return width_; }
+     [[nodiscard]] i32 height() const noexcept { return height_; }
++    [[nodiscard]] i32 pixel_scale() const noexcept { return pixel_scale_; }
++    [[nodiscard]] i32 logical_width() const noexcept {
++        return pixel_scale_ > 0 ? width_ / pixel_scale_ : width_;
++    }
++    [[nodiscard]] i32 logical_height() const noexcept {
++        return pixel_scale_ > 0 ? height_ / pixel_scale_ : height_;
++    }
+     [[nodiscard]] bool is_mutable() const noexcept { return mutable_; }
+     [[nodiscard]] ImageAlphaKind alpha_kind() const noexcept {
+         return alpha_kind_;
+@@ -118,6 +132,11 @@
+                                      Pixel pixel,
+                                      bool blend,
+                                      bool track_dirty);
++    [[nodiscard]] Status store_logical_pixel(i32 x,
++                                             i32 y,
++                                             Pixel pixel,
++                                             bool blend,
++                                             bool track_dirty);
+     Image(i32 width,
+           i32 height,
+           bool mutable_image,
+@@ -125,6 +144,7 @@
+ 
+     i32 width_ {0};
+     i32 height_ {0};
++    i32 pixel_scale_ {1};
+     bool mutable_ {false};
+     std::vector<Pixel> pixels_;
+     std::vector<Pixel> device_pixels_;
+--- a/Core/src/graphics/Graphics.cpp
++++ b/Core/src/graphics/Graphics.cpp
+@@ -148,33 +148,53 @@
+     usize source_x,
+     usize source_y,
+     usize width,
+-    usize height) noexcept {
++    usize height,
++    usize source_scale = 1U,
++    usize destination_scale = 1U) noexcept {
+     std::atomic<bool> changed {false};
+     const auto blit_rows = [&](usize row_begin, usize row_end) {
+         bool local_changed = false;
+         for (usize row = row_begin; row < row_end; ++row) {
+-            const usize destination_offset =
+-                (destination_y + row) * target_stride + destination_x;
+-            const usize source_offset =
+-                (source_y + row) * source_stride + source_x;
++            const usize source_row_offset =
++                (source_y + row * source_scale) * source_stride;
++            const usize destination_row_offset =
++                (destination_y + row * destination_scale) * target_stride;
+             if constexpr (AlphaKind == ImageAlphaKind::opaque) {
+-                // Immutable opaque images already carry device-format pixels.
+-                // Compare/copy whole rows so libc/NEON can process a sprite in
+-                // wide chunks instead of doing a branch + store per pixel.
+-                const Pixel* source_row = source_pixels.data() + source_offset;
+-                Pixel* destination_row = target_pixels.data() + destination_offset;
+-                const usize row_bytes = width * sizeof(Pixel);
+-                if (std::memcmp(
+-                        source_row, destination_row, row_bytes) != 0) {
+-                    std::memcpy(destination_row, source_row, row_bytes);
+-                    local_changed = true;
++                if (source_scale == 1U && destination_scale == 1U) {
++                    // Immutable opaque images already carry device-format
++                    // pixels.  Compare/copy whole rows so libc/NEON can
++                    // process a sprite in wide chunks.
++                    const Pixel* source_row =
++                        source_pixels.data() + source_row_offset + source_x;
++                    Pixel* destination_row =
++                        target_pixels.data() + destination_row_offset +
++                        destination_x;
++                    const usize row_bytes = width * sizeof(Pixel);
++                    if (std::memcmp(
++                            source_row, destination_row, row_bytes) != 0) {
++                        std::memcpy(destination_row, source_row, row_bytes);
++                        local_changed = true;
++                    }
++                    continue;
+                 }
+-            } else {
+-                for (usize column = 0; column < width; ++column) {
+-                    local_changed = composite_classified_device_pixel<AlphaKind>(
+-                        source_pixels[source_offset + column],
+-                        target_pixels[destination_offset + column]) ||
+-                        local_changed;
++            }
++            for (usize column = 0; column < width; ++column) {
++                const Pixel source_value = source_pixels[
++                    source_row_offset + source_x + column * source_scale];
++                for (usize block_row = 0; block_row < destination_scale;
++                     ++block_row) {
++                    const usize destination_offset =
++                        destination_row_offset + block_row * target_stride +
++                        destination_x + column * destination_scale;
++                    for (usize block_column = 0;
++                         block_column < destination_scale; ++block_column) {
++                        local_changed =
++                            composite_classified_device_pixel<AlphaKind>(
++                                source_value,
++                                target_pixels[
++                                    destination_offset + block_column]) ||
++                            local_changed;
++                    }
+                 }
+             }
+         }
+@@ -204,20 +224,34 @@
+     usize destination_x,
+     usize destination_y,
+     usize width,
+-    usize height) noexcept {
++    usize height,
++    usize destination_scale = 1U) noexcept {
+     std::atomic<bool> changed {false};
+     const auto blit_rows = [&](usize row_begin, usize row_end) {
+         bool local_changed = false;
+         for (usize row = row_begin; row < row_end; ++row) {
+-            const usize destination_offset =
+-                (destination_y + row) * target_stride + destination_x;
++            const usize destination_row_offset =
++                (destination_y + row * destination_scale) * target_stride;
+             i64 source_index = first_source_index +
+                 static_cast<i64>(row) * row_step;
+             for (usize column = 0; column < width; ++column) {
+-                local_changed = composite_classified_device_pixel<AlphaKind>(
+-                    source_base[static_cast<usize>(source_index)],
+-                    target_pixels[destination_offset + column]) ||
+-                    local_changed;
++                const Pixel source_value =
++                    source_base[static_cast<usize>(source_index)];
++                for (usize block_row = 0; block_row < destination_scale;
++                     ++block_row) {
++                    const usize destination_offset =
++                        destination_row_offset + block_row * target_stride +
++                        destination_x + column * destination_scale;
++                    for (usize block_column = 0;
++                         block_column < destination_scale; ++block_column) {
++                        local_changed =
++                            composite_classified_device_pixel<AlphaKind>(
++                                source_value,
++                                target_pixels[
++                                    destination_offset + block_column]) ||
++                            local_changed;
++                    }
++                }
+                 source_index += column_step;
+             }
+         }
+@@ -352,11 +386,12 @@
+         if (sample == range->second) break;
+     }
+     if (wrote_pixel) {
++        const i64 scale = target.pixel_scale();
+         target.mark_dirty_region(
+-            static_cast<i32>(dirty_left),
+-            static_cast<i32>(dirty_top),
+-            static_cast<i32>(dirty_right - dirty_left + 1),
+-            static_cast<i32>(dirty_bottom - dirty_top + 1));
++            static_cast<i32>(dirty_left * scale),
++            static_cast<i32>(dirty_top * scale),
++            static_cast<i32>((dirty_right - dirty_left + 1) * scale),
++            static_cast<i32>((dirty_bottom - dirty_top + 1) * scale));
+     }
+     return {};
+ }
+@@ -581,8 +616,8 @@
+ Rect target_bounds(const Image& image) noexcept {
+     return Rect {.x = 0,
+                  .y = 0,
+-                 .width = image.width(),
+-                 .height = image.height()};
++                 .width = image.logical_width(),
++                 .height = image.logical_height()};
+ }
+ 
+ Status set_clip(GraphicsContext& context,
+@@ -714,42 +749,52 @@
+     if (empty(fill)) {
+         return {};
+     }
++    const i32 pixel_scale = target.pixel_scale();
++    const Rect device_fill {
++        .x = fill.x * pixel_scale,
++        .y = fill.y * pixel_scale,
++        .width = fill.width * pixel_scale,
++        .height = fill.height * pixel_scale,
++    };
+     if (alpha(context.color) == 255U) {
+         const Pixel device_color = rgb565_roundtrip(context.color);
+         auto pixels = target.mutable_pixels();
+         const usize stride = static_cast<usize>(target.width());
+-        if (fill.x == 0 && fill.width == target.width()) {
+-            const usize offset = static_cast<usize>(fill.y) * stride;
+-            const usize count = static_cast<usize>(fill.height) * stride;
++        if (device_fill.x == 0 && device_fill.width == target.width()) {
++            const usize offset = static_cast<usize>(device_fill.y) * stride;
++            const usize count = static_cast<usize>(device_fill.height) * stride;
+             std::fill_n(
+                 pixels.begin() + static_cast<std::ptrdiff_t>(offset),
+                 count,
+                 device_color);
+         } else {
+-            for (i32 row = 0; row < fill.height; ++row) {
++            for (i32 row = 0; row < device_fill.height; ++row) {
+                 const usize offset =
+-                    static_cast<usize>(fill.y + row) * stride +
+-                    static_cast<usize>(fill.x);
++                    static_cast<usize>(device_fill.y + row) * stride +
++                    static_cast<usize>(device_fill.x);
+                 std::fill_n(
+                     pixels.begin() + static_cast<std::ptrdiff_t>(offset),
+-                    fill.width,
++                    device_fill.width,
+                     device_color);
+             }
+         }
+-        target.mark_dirty_region(fill.x, fill.y, fill.width, fill.height);
++        target.mark_dirty_region(device_fill.x,
++                                 device_fill.y,
++                                 device_fill.width,
++                                 device_fill.height);
+         return {};
+     }
+     auto pixels = target.mutable_pixels();
+     const usize target_stride = static_cast<usize>(target.width());
+-    const usize fill_width = static_cast<usize>(fill.width);
+-    const usize fill_height = static_cast<usize>(fill.height);
++    const usize fill_width = static_cast<usize>(device_fill.width);
++    const usize fill_height = static_cast<usize>(device_fill.height);
+     std::atomic<bool> changed {false};
+     const auto fill_rows = [&](usize row_begin, usize row_end) {
+         bool local_changed = false;
+         for (usize row = row_begin; row < row_end; ++row) {
+             const usize offset =
+-                (static_cast<usize>(fill.y) + row) * target_stride +
+-                static_cast<usize>(fill.x);
++                (static_cast<usize>(device_fill.y) + row) * target_stride +
++                static_cast<usize>(device_fill.x);
+             for (usize column = 0; column < fill_width; ++column) {
+                 local_changed = composite_device_pixel(
+                     context.color, pixels[offset + column]) || local_changed;
+@@ -766,7 +811,10 @@
+         fill_rows(0U, fill_height);
+     }
+     if (changed.load(std::memory_order_relaxed)) {
+-        target.mark_dirty_region(fill.x, fill.y, fill.width, fill.height);
++        target.mark_dirty_region(device_fill.x,
++                                 device_fill.y,
++                                 device_fill.width,
++                                 device_fill.height);
+     }
+     return {};
+ }
+@@ -793,26 +841,36 @@
+     if (empty(clear)) {
+         return {};
+     }
++    const i32 pixel_scale = target.pixel_scale();
++    const Rect device_clear {
++        .x = clear.x * pixel_scale,
++        .y = clear.y * pixel_scale,
++        .width = clear.width * pixel_scale,
++        .height = clear.height * pixel_scale,
++    };
+     auto pixels = target.mutable_pixels();
+     const usize stride = static_cast<usize>(target.width());
+-    if (clear.x == 0 && clear.width == target.width()) {
+-        const usize offset = static_cast<usize>(clear.y) * stride;
+-        const usize count = static_cast<usize>(clear.height) * stride;
++    if (device_clear.x == 0 && device_clear.width == target.width()) {
++        const usize offset = static_cast<usize>(device_clear.y) * stride;
++        const usize count = static_cast<usize>(device_clear.height) * stride;
+         std::fill_n(pixels.begin() + static_cast<std::ptrdiff_t>(offset),
+                     count,
+                     0U);
+     } else {
+-        for (i32 row = 0; row < clear.height; ++row) {
++        for (i32 row = 0; row < device_clear.height; ++row) {
+             const usize offset =
+-                static_cast<usize>(clear.y + row) * stride +
+-                static_cast<usize>(clear.x);
++                static_cast<usize>(device_clear.y + row) * stride +
++                static_cast<usize>(device_clear.x);
+             std::fill_n(
+                 pixels.begin() + static_cast<std::ptrdiff_t>(offset),
+-                clear.width,
++                device_clear.width,
+                 0U);
+         }
+     }
+-    target.mark_dirty_region(clear.x, clear.y, clear.width, clear.height);
++    target.mark_dirty_region(device_clear.x,
++                             device_clear.y,
++                             device_clear.width,
++                             device_clear.height);
+     return {};
+ }
+ 
+@@ -891,10 +949,11 @@
+         }
+     }
+     if (wrote_pixel) {
+-        target.mark_dirty_region(visible.x,
+-                                 visible.y,
+-                                 visible.width,
+-                                 visible.height);
++        const i32 scale = target.pixel_scale();
++        target.mark_dirty_region(visible.x * scale,
++                                 visible.y * scale,
++                                 visible.width * scale,
++                                 visible.height * scale);
+     }
+     return {};
+ }
+@@ -1060,11 +1119,12 @@
+         }
+     }
+     if (wrote_pixel) {
++        const i64 scale = target.pixel_scale();
+         target.mark_dirty_region(
+-            static_cast<i32>(visible_left),
+-            static_cast<i32>(visible_top),
+-            static_cast<i32>(visible_right - visible_left + 1),
+-            static_cast<i32>(visible_bottom - visible_top + 1));
++            static_cast<i32>(visible_left * scale),
++            static_cast<i32>(visible_top * scale),
++            static_cast<i32>((visible_right - visible_left + 1) * scale),
++            static_cast<i32>((visible_bottom - visible_top + 1) * scale));
+     }
+     return {};
+ }
+@@ -1077,8 +1137,8 @@
+                   i32 anchor) {
+     auto placement = anchored_rect(saturated_add(x, context.translate_x),
+                                    saturated_add(y, context.translate_y),
+-                                   source.width(),
+-                                   source.height(),
++                                   source.logical_width(),
++                                   source.logical_height(),
+                                    anchor,
+                                    false);
+     if (!placement) return std::unexpected(placement.error());
+@@ -1111,19 +1171,21 @@
+             return std::unexpected(snapshot_count.error());
+         }
+         snapshot.resize(*snapshot_count);
++        const i32 snapshot_scale = source.pixel_scale();
+         for (i32 row = 0; row < visible.height; ++row) {
+-            const usize source_offset =
++            const usize source_row =
+                 static_cast<usize>(first_source_y + row) *
+-                    static_cast<usize>(source.width()) +
+-                static_cast<usize>(first_source_x);
+-            const usize destination_offset =
+-                static_cast<usize>(row) *
+-                static_cast<usize>(visible.width);
+-            std::copy_n(source.pixels().begin() +
+-                            static_cast<std::ptrdiff_t>(source_offset),
+-                        visible.width,
+-                        snapshot.begin() +
+-                            static_cast<std::ptrdiff_t>(destination_offset));
++                static_cast<usize>(snapshot_scale) *
++                static_cast<usize>(source.width());
++            for (i32 column = 0; column < visible.width; ++column) {
++                snapshot[static_cast<usize>(row) *
++                             static_cast<usize>(visible.width) +
++                         static_cast<usize>(column)] =
++                    source.pixels()[
++                        source_row +
++                        static_cast<usize>(first_source_x + column) *
++                            static_cast<usize>(snapshot_scale)];
++            }
+         }
+     }
+     auto target_pixels = target.mutable_pixels();
+@@ -1143,44 +1205,54 @@
+     const usize blit_source_stride = needs_snapshot
+         ? visible_width
+         : source_stride;
++    const usize blit_source_scale = needs_snapshot
++        ? 1U
++        : static_cast<usize>(source.pixel_scale());
+     const usize blit_source_x = needs_snapshot
+         ? 0U
+-        : static_cast<usize>(first_source_x);
++        : static_cast<usize>(first_source_x) * blit_source_scale;
+     const usize blit_source_y = needs_snapshot
+         ? 0U
+-        : static_cast<usize>(first_source_y);
++        : static_cast<usize>(first_source_y) * blit_source_scale;
++    const usize target_scale = static_cast<usize>(target.pixel_scale());
+     const bool changed = [&]() noexcept {
+         switch (alpha_kind) {
+         case ImageAlphaKind::opaque:
+             return blit_linear_pixels<ImageAlphaKind::opaque>(
+                 target_pixels, target_stride,
+                 blit_source, blit_source_stride,
+-                static_cast<usize>(visible.x),
+-                static_cast<usize>(visible.y),
++                static_cast<usize>(visible.x) * target_scale,
++                static_cast<usize>(visible.y) * target_scale,
+                 blit_source_x, blit_source_y,
+-                visible_width, static_cast<usize>(visible.height));
++                visible_width, static_cast<usize>(visible.height),
++                blit_source_scale, target_scale);
+         case ImageAlphaKind::binary:
+             return blit_linear_pixels<ImageAlphaKind::binary>(
+                 target_pixels, target_stride,
+                 blit_source, blit_source_stride,
+-                static_cast<usize>(visible.x),
+-                static_cast<usize>(visible.y),
++                static_cast<usize>(visible.x) * target_scale,
++                static_cast<usize>(visible.y) * target_scale,
+                 blit_source_x, blit_source_y,
+-                visible_width, static_cast<usize>(visible.height));
++                visible_width, static_cast<usize>(visible.height),
++                blit_source_scale, target_scale);
+         case ImageAlphaKind::translucent:
+             return blit_linear_pixels<ImageAlphaKind::translucent>(
+                 target_pixels, target_stride,
+                 blit_source, blit_source_stride,
+-                static_cast<usize>(visible.x),
+-                static_cast<usize>(visible.y),
++                static_cast<usize>(visible.x) * target_scale,
++                static_cast<usize>(visible.y) * target_scale,
+                 blit_source_x, blit_source_y,
+-                visible_width, static_cast<usize>(visible.height));
++                visible_width, static_cast<usize>(visible.height),
++                blit_source_scale, target_scale);
+         }
+         return false;
+     }();
+     if (changed) {
+         target.mark_dirty_region(
+-            visible.x, visible.y, visible.width, visible.height);
++            visible.x * static_cast<i32>(target_scale),
++            visible.y * static_cast<i32>(target_scale),
++            visible.width * static_cast<i32>(target_scale),
++            visible.height * static_cast<i32>(target_scale));
+     }
+     return {};
+ }
+@@ -1197,8 +1269,8 @@
+                    i32 y,
+                    i32 anchor) {
+     if (source_x < 0 || source_y < 0 || width < 0 || height < 0 ||
+-        static_cast<i64>(source_x) + width > source.width() ||
+-        static_cast<i64>(source_y) + height > source.height()) {
++        static_cast<i64>(source_x) + width > source.logical_width() ||
++        static_cast<i64>(source_y) + height > source.logical_height()) {
+         return fail(ErrorCode::out_of_range,
+                     "image region is outside the source image");
+     }
+@@ -1250,18 +1322,20 @@
+             return std::unexpected(snapshot_count.error());
+         }
+         snapshot.resize(*snapshot_count);
++        const i32 snapshot_scale = source.pixel_scale();
+         for (i32 row = 0; row < height; ++row) {
+-            const usize source_offset =
++            const usize source_row =
+                 static_cast<usize>(source_y + row) *
+-                    static_cast<usize>(source.width()) +
+-                static_cast<usize>(source_x);
+-            const usize destination_offset =
+-                static_cast<usize>(row) * static_cast<usize>(width);
+-            std::copy_n(source.pixels().begin() +
+-                            static_cast<std::ptrdiff_t>(source_offset),
+-                        width,
+-                        snapshot.begin() +
+-                            static_cast<std::ptrdiff_t>(destination_offset));
++                static_cast<usize>(snapshot_scale) *
++                static_cast<usize>(source.width());
++            for (i32 column = 0; column < width; ++column) {
++                snapshot[static_cast<usize>(row) * static_cast<usize>(width) +
++                         static_cast<usize>(column)] =
++                    source.pixels()[
++                        source_row +
++                        static_cast<usize>(source_x + column) *
++                            static_cast<usize>(snapshot_scale)];
++            }
+         }
+     }
+     auto target_pixels = target.mutable_pixels();
+@@ -1271,6 +1345,9 @@
+     const i64 source_stride = needs_snapshot
+         ? static_cast<i64>(width)
+         : static_cast<i64>(source.width());
++    const i64 region_source_scale =
++        needs_snapshot ? 1 : static_cast<i64>(source.pixel_scale());
++    const usize target_scale = static_cast<usize>(target.pixel_scale());
+     const ImageAlphaKind alpha_kind = needs_snapshot
+         ? ImageAlphaKind::translucent
+         : source.alpha_kind();
+@@ -1282,10 +1359,14 @@
+     // most calls request TRANS_NONE. Keep those calls on the contiguous-row
+     // blitter instead of paying signed affine-index arithmetic per pixel.
+     if (!needs_snapshot && transform_value == Transform::none) {
+-        const usize visible_source_x = static_cast<usize>(source_x) +
+-            static_cast<usize>(static_cast<i64>(visible.x) - placement.x);
+-        const usize visible_source_y = static_cast<usize>(source_y) +
+-            static_cast<usize>(static_cast<i64>(visible.y) - placement.y);
++        const usize visible_source_x =
++            (static_cast<usize>(source_x) +
++             static_cast<usize>(static_cast<i64>(visible.x) - placement.x)) *
++            static_cast<usize>(region_source_scale);
++        const usize visible_source_y =
++            (static_cast<usize>(source_y) +
++             static_cast<usize>(static_cast<i64>(visible.y) - placement.y)) *
++            static_cast<usize>(region_source_scale);
+         const bool changed = [&]() noexcept {
+             switch (alpha_kind) {
+             case ImageAlphaKind::opaque:
+@@ -1293,37 +1374,43 @@
+                     target_pixels, target_stride,
+                     source_device_pixels,
+                     static_cast<usize>(source.width()),
+-                    static_cast<usize>(visible.x),
+-                    static_cast<usize>(visible.y),
++                    static_cast<usize>(visible.x) * target_scale,
++                    static_cast<usize>(visible.y) * target_scale,
+                     visible_source_x, visible_source_y,
+                     static_cast<usize>(visible.width),
+-                    static_cast<usize>(visible.height));
++                    static_cast<usize>(visible.height),
++                    static_cast<usize>(region_source_scale), target_scale);
+             case ImageAlphaKind::binary:
+                 return blit_linear_pixels<ImageAlphaKind::binary>(
+                     target_pixels, target_stride,
+                     source_device_pixels,
+                     static_cast<usize>(source.width()),
+-                    static_cast<usize>(visible.x),
+-                    static_cast<usize>(visible.y),
++                    static_cast<usize>(visible.x) * target_scale,
++                    static_cast<usize>(visible.y) * target_scale,
+                     visible_source_x, visible_source_y,
+                     static_cast<usize>(visible.width),
+-                    static_cast<usize>(visible.height));
++                    static_cast<usize>(visible.height),
++                    static_cast<usize>(region_source_scale), target_scale);
+             case ImageAlphaKind::translucent:
+                 return blit_linear_pixels<ImageAlphaKind::translucent>(
+                     target_pixels, target_stride,
+                     source_pixels,
+                     static_cast<usize>(source.width()),
+-                    static_cast<usize>(visible.x),
+-                    static_cast<usize>(visible.y),
++                    static_cast<usize>(visible.x) * target_scale,
++                    static_cast<usize>(visible.y) * target_scale,
+                     visible_source_x, visible_source_y,
+                     static_cast<usize>(visible.width),
+-                    static_cast<usize>(visible.height));
++                    static_cast<usize>(visible.height),
++                    static_cast<usize>(region_source_scale), target_scale);
+             }
+             return false;
+         }();
+         if (changed) {
+             target.mark_dirty_region(
+-                visible.x, visible.y, visible.width, visible.height);
++                visible.x * static_cast<i32>(target_scale),
++                visible.y * static_cast<i32>(target_scale),
++                visible.width * static_cast<i32>(target_scale),
++                visible.height * static_cast<i32>(target_scale));
+         }
+         return {};
+     }
+@@ -1331,8 +1418,11 @@
+     const Pixel* source_base = needs_snapshot
+         ? snapshot.data()
+         : strided_source.data() +
+-            static_cast<usize>(source_y) * static_cast<usize>(source.width()) +
+-            static_cast<usize>(source_x);
++            static_cast<usize>(source_y) *
++                static_cast<usize>(region_source_scale) *
++                static_cast<usize>(source.width()) +
++            static_cast<usize>(source_x) *
++                static_cast<usize>(region_source_scale);
+ 
+     // Transform is affine with coefficients in {-1, 0, 1}. Resolve it once per
+     // blit and advance a signed source index instead of switching and
+@@ -1347,43 +1437,49 @@
+         static_cast<i64>(steps.column_y) * first_local_x +
+         static_cast<i64>(steps.row_y) * first_local_y;
+     const i64 column_step =
+-        static_cast<i64>(steps.column_y) * source_stride + steps.column_x;
++        (static_cast<i64>(steps.column_y) * source_stride +
++         steps.column_x) * region_source_scale;
+     const i64 row_step =
+-        static_cast<i64>(steps.row_y) * source_stride + steps.row_x;
++        (static_cast<i64>(steps.row_y) * source_stride +
++         steps.row_x) * region_source_scale;
+     const i64 first_source_index =
+-        first_source_y * source_stride + first_source_x;
++        (first_source_y * source_stride + first_source_x) *
++        region_source_scale;
+     const bool changed = [&]() noexcept {
+         switch (alpha_kind) {
+         case ImageAlphaKind::opaque:
+             return blit_strided_pixels<ImageAlphaKind::opaque>(
+                 target_pixels, target_stride, source_base,
+                 first_source_index, column_step, row_step,
+-                static_cast<usize>(visible.x),
+-                static_cast<usize>(visible.y),
++                static_cast<usize>(visible.x) * target_scale,
++                static_cast<usize>(visible.y) * target_scale,
+                 static_cast<usize>(visible.width),
+-                static_cast<usize>(visible.height));
++                static_cast<usize>(visible.height), target_scale);
+         case ImageAlphaKind::binary:
+             return blit_strided_pixels<ImageAlphaKind::binary>(
+                 target_pixels, target_stride, source_base,
+                 first_source_index, column_step, row_step,
+-                static_cast<usize>(visible.x),
+-                static_cast<usize>(visible.y),
++                static_cast<usize>(visible.x) * target_scale,
++                static_cast<usize>(visible.y) * target_scale,
+                 static_cast<usize>(visible.width),
+-                static_cast<usize>(visible.height));
++                static_cast<usize>(visible.height), target_scale);
+         case ImageAlphaKind::translucent:
+             return blit_strided_pixels<ImageAlphaKind::translucent>(
+                 target_pixels, target_stride, source_base,
+                 first_source_index, column_step, row_step,
+-                static_cast<usize>(visible.x),
+-                static_cast<usize>(visible.y),
++                static_cast<usize>(visible.x) * target_scale,
++                static_cast<usize>(visible.y) * target_scale,
+                 static_cast<usize>(visible.width),
+-                static_cast<usize>(visible.height));
++                static_cast<usize>(visible.height), target_scale);
+         }
+         return false;
+     }();
+     if (changed) {
+         target.mark_dirty_region(
+-            visible.x, visible.y, visible.width, visible.height);
++            visible.x * static_cast<i32>(target_scale),
++            visible.y * static_cast<i32>(target_scale),
++            visible.width * static_cast<i32>(target_scale),
++            visible.height * static_cast<i32>(target_scale));
+     }
+     return {};
+ }
+@@ -1466,29 +1562,40 @@
+     std::atomic<bool> changed {false};
+     const usize visible_width = static_cast<usize>(visible.width);
+     const usize visible_height = static_cast<usize>(visible.height);
++    const usize target_scale = static_cast<usize>(target.pixel_scale());
+     const auto draw_rows = [&](usize row_begin, usize row_end) {
+         bool local_changed = false;
+         for (usize row = row_begin; row < row_end; ++row) {
+             const i64 source_index = static_cast<i64>(offset) +
+                 (first_source_row + static_cast<i64>(row)) * scan_length +
+                 first_source_column;
+-            const usize destination_offset =
+-                (static_cast<usize>(visible.y) + row) * target_stride +
+-                static_cast<usize>(visible.x);
++            const usize destination_row =
++                (static_cast<usize>(visible.y) + row) * target_scale *
++                target_stride;
+             for (usize column = 0U; column < visible_width; ++column) {
+-                const Pixel pixel_value = pixels[static_cast<usize>(
++                const Pixel source_value = pixels[static_cast<usize>(
+                     source_index + static_cast<i64>(column))];
+-                Pixel& destination = target_pixels[destination_offset + column];
+-                if (process_alpha) {
+-                    local_changed =
+-                        composite_device_pixel(pixel_value, destination) ||
+-                        local_changed;
+-                } else {
+-                    const Pixel device_pixel =
+-                        rgb565_roundtrip(opaque(pixel_value));
+-                    if (device_pixel != destination) {
+-                        destination = device_pixel;
+-                        local_changed = true;
++                const Pixel opaque_value =
++                    rgb565_roundtrip(opaque(source_value));
++                for (usize block_row = 0; block_row < target_scale;
++                     ++block_row) {
++                    const usize destination_offset =
++                        destination_row + block_row * target_stride +
++                        (static_cast<usize>(visible.x) + column) *
++                            target_scale;
++                    for (usize block_column = 0;
++                         block_column < target_scale; ++block_column) {
++                        Pixel& destination =
++                            target_pixels[destination_offset + block_column];
++                        if (process_alpha) {
++                            local_changed =
++                                composite_device_pixel(source_value,
++                                                       destination) ||
++                                local_changed;
++                        } else if (opaque_value != destination) {
++                            destination = opaque_value;
++                            local_changed = true;
++                        }
+                     }
+                 }
+             }
+@@ -1508,7 +1615,10 @@
+     }
+     if (changed.load(std::memory_order_relaxed)) {
+         target.mark_dirty_region(
+-            visible.x, visible.y, visible.width, visible.height);
++            visible.x * static_cast<i32>(target_scale),
++            visible.y * static_cast<i32>(target_scale),
++            visible.width * static_cast<i32>(target_scale),
++            visible.height * static_cast<i32>(target_scale));
+     }
+     return {};
+ }
+--- a/Core/src/graphics/Image.cpp
++++ b/Core/src/graphics/Image.cpp
+@@ -140,6 +140,27 @@
+     return create_mutable_argb(width, height, 0xFFFFFFFFU);
+ }
+ 
++Result<Image> Image::create_mutable_scaled(i32 logical_width,
++                                           i32 logical_height,
++                                           i32 pixel_scale) {
++    if (pixel_scale <= 0) {
++        return fail(ErrorCode::invalid_argument,
++                    "image pixel scale must be positive");
++    }
++    if (logical_width <= 0 || logical_height <= 0 ||
++        logical_width > std::numeric_limits<i32>::max() / pixel_scale ||
++        logical_height > std::numeric_limits<i32>::max() / pixel_scale) {
++        return fail(ErrorCode::overflow,
++                    "scaled image dimensions overflow");
++    }
++    auto scaled = create_mutable_argb(logical_width * pixel_scale,
++                                       logical_height * pixel_scale,
++                                       0xFFFFFFFFU);
++    if (!scaled) return std::unexpected(scaled.error());
++    scaled->pixel_scale_ = pixel_scale;
++    return scaled;
++}
++
+ Result<Image> Image::create_mutable_argb(i32 width,
+                                          i32 height,
+                                          Pixel initial_pixel) {
+@@ -305,26 +326,59 @@
+ }
+ 
+ Result<Pixel> Image::pixel(i32 x, i32 y) const {
+-    if (x < 0 || y < 0 || x >= width_ || y >= height_) {
++    if (x < 0 || y < 0 || x >= logical_width() || y >= logical_height()) {
+         return fail(ErrorCode::out_of_range,
+                     "pixel coordinate is outside the image");
+     }
+-    return pixels_[static_cast<usize>(y) * static_cast<usize>(width_) +
+-                   static_cast<usize>(x)];
++    const i32 device_x = x * pixel_scale_;
++    const i32 device_y = y * pixel_scale_;
++    return pixels_[static_cast<usize>(device_y) * static_cast<usize>(width_) +
++                   static_cast<usize>(device_x)];
+ }
+ 
+ Status Image::set_pixel(i32 x,
+                         i32 y,
+                         Pixel pixel_value,
+                         bool blend) {
+-    return store_pixel(x, y, pixel_value, blend, true);
++    return store_logical_pixel(x, y, pixel_value, blend, true);
+ }
+ 
+ Status Image::set_pixel_untracked(i32 x,
+                                   i32 y,
+                                   Pixel pixel_value,
+                                   bool blend) {
+-    return store_pixel(x, y, pixel_value, blend, false);
++    return store_logical_pixel(x, y, pixel_value, blend, false);
++}
++
++Status Image::store_logical_pixel(i32 x,
++                                  i32 y,
++                                  Pixel pixel_value,
++                                  bool blend,
++                                  bool track_dirty) {
++    if (!mutable_) {
++        return fail(ErrorCode::invalid_state,
++                    "cannot draw into an immutable image");
++    }
++    if (x < 0 || y < 0 || x >= logical_width() || y >= logical_height()) {
++        return {};
++    }
++    const i32 scale = pixel_scale_ > 0 ? pixel_scale_ : 1;
++    const i32 device_x = x * scale;
++    const i32 device_y = y * scale;
++    for (i32 block_y = 0; block_y < scale; ++block_y) {
++        for (i32 block_x = 0; block_x < scale; ++block_x) {
++            auto stored = store_pixel(device_x + block_x,
++                                      device_y + block_y,
++                                      pixel_value,
++                                      blend,
++                                      false);
++            if (!stored) return stored;
++        }
++    }
++    if (track_dirty) {
++        mark_dirty_region(device_x, device_y, scale, scale);
++    }
++    return {};
+ }
+ 
+ Status Image::store_pixel(i32 x,
+--- a/Core/src/graphics/TextRasterizer.cpp
++++ b/Core/src/graphics/TextRasterizer.cpp
+@@ -14,6 +14,7 @@
+ #include <vector>
+ 
+ #include "PhoneMEFontData.hpp"
++#include "phoneme/graphics/CanvasScale.hpp"
+ #include "phoneme/graphics/Graphics.hpp"
+ #include "phoneme/vm/PerformanceCounters.hpp"
+ 
+@@ -376,18 +377,21 @@
+         return fail(ErrorCode::internal_error,
+                     "text fallback mask dimensions are invalid");
+     }
++    // destination_left/top and the mask itself are device pixels; clip stays
++    // in logical LCDUI coordinates and is expanded to device pixels here.
++    const i64 scale = target.pixel_scale();
+     const Rect target_clip = intersect(clip, target_bounds(target));
+     const i64 mask_height = static_cast<i64>(mask.size()) /
+                             static_cast<i64>(mask_width);
+-    const i64 clip_right = static_cast<i64>(target_clip.x) +
+-                           target_clip.width;
+-    const i64 clip_bottom = static_cast<i64>(target_clip.y) +
+-                            target_clip.height;
+-    const i64 visible_left = std::max<i64>(target_clip.x, destination_left);
++    const i64 clip_left = static_cast<i64>(target_clip.x) * scale;
++    const i64 clip_top = static_cast<i64>(target_clip.y) * scale;
++    const i64 clip_right = clip_left + static_cast<i64>(target_clip.width) * scale;
++    const i64 clip_bottom = clip_top + static_cast<i64>(target_clip.height) * scale;
++    const i64 visible_left = std::max<i64>(clip_left, destination_left);
+     const i64 visible_right =
+         std::min<i64>(clip_right,
+                       destination_left + static_cast<i64>(mask_width));
+-    const i64 visible_top = std::max<i64>(target_clip.y, destination_top);
++    const i64 visible_top = std::max<i64>(clip_top, destination_top);
+     const i64 visible_bottom =
+         std::min<i64>(clip_bottom, destination_top + mask_height);
+     if (visible_right <= visible_left || visible_bottom <= visible_top) {
+@@ -471,16 +475,20 @@
+ 
+ struct CoreTextMaskKey final {
+     i32 font_key {0};
++    i32 pixel_scale {1};
+     std::u32string text;
+ 
+     [[nodiscard]] bool operator==(const CoreTextMaskKey& other) const noexcept {
+-        return font_key == other.font_key && text == other.text;
++        return font_key == other.font_key &&
++               pixel_scale == other.pixel_scale && text == other.text;
+     }
+ };
+ 
+ struct CoreTextMaskKeyHash final {
+     [[nodiscard]] usize operator()(const CoreTextMaskKey& key) const noexcept {
+         usize hash = static_cast<usize>(static_cast<u32>(key.font_key)) +
++                     static_cast<usize>(static_cast<u32>(key.pixel_scale)) *
++                         0x85EBCA6BU +
+                      0x9E3779B9U;
+         for (char32_t character : key.text) {
+             hash ^= static_cast<usize>(character) + 0x9E3779B9U +
+@@ -512,10 +520,12 @@
+ 
+ [[nodiscard]] std::shared_ptr<const CachedCoreTextMask>
+ cached_core_text_mask(const Font& font,
+-                      std::span<const char32_t> text) {
++                      std::span<const char32_t> text,
++                      i32 pixel_scale) {
+     if (text.size() > kCoreTextMaskCacheMaximumCodePoints) return {};
+     CoreTextMaskKey key {
+         .font_key = font_cache_key(font),
++        .pixel_scale = pixel_scale,
+         .text = std::u32string(text.begin(), text.end()),
+     };
+     auto& cache = core_text_mask_cache();
+@@ -531,7 +541,8 @@
+ 
+ void cache_core_text_mask(const Font& font,
+                           std::span<const char32_t> text,
+-                          std::shared_ptr<const CachedCoreTextMask> value) {
++                          std::shared_ptr<const CachedCoreTextMask> value,
++                          i32 pixel_scale) {
+     if (!value || text.size() > kCoreTextMaskCacheMaximumCodePoints ||
+         value->width > kCoreTextMaskCacheMaximumWidth ||
+         value->mask.size() > kCoreTextMaskCacheMaximumBytes) {
+@@ -539,6 +550,7 @@
+     }
+     CoreTextMaskKey key {
+         .font_key = font_cache_key(font),
++        .pixel_scale = pixel_scale,
+         .text = std::u32string(text.begin(), text.end()),
+     };
+     auto& cache = core_text_mask_cache();
+@@ -568,16 +580,19 @@
+ }
+ 
+ [[nodiscard]] std::shared_ptr<const CachedFont> create_font(
+-    const Font& font) {
++    const Font& font,
++    i32 pixel_scale) {
+     const CTFontUIFontType font_type =
+         font.face() == static_cast<i32>(FontFace::monospace)
+         ? kCTFontUIFontUserFixedPitch
+         : kCTFontUIFontSystem;
++    const CGFloat point_size =
++        kCoreTextFallbackPointSize * static_cast<CGFloat>(pixel_scale);
+     CTFontRef base = CTFontCreateUIFontForLanguage(
+-        font_type, kCoreTextFallbackPointSize, nullptr);
++        font_type, point_size, nullptr);
+     if (base == nullptr) {
+         base = CTFontCreateWithName(CFSTR("Helvetica"),
+-                                    kCoreTextFallbackPointSize,
++                                    point_size,
+                                     nullptr);
+     }
+     if (base == nullptr) {
+@@ -594,7 +609,7 @@
+     if (traits != 0U) {
+         CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(
+             base,
+-            kCoreTextFallbackPointSize,
++            point_size,
+             nullptr,
+             traits,
+             traits);
+@@ -607,17 +622,18 @@
+ }
+ 
+ [[nodiscard]] std::shared_ptr<const CachedFont> cached_font(
+-    const Font& font) {
++    const Font& font,
++    i32 pixel_scale) {
+     static std::mutex mutex;
+     static std::unordered_map<i32, std::shared_ptr<const CachedFont>> cache;
+ 
+-    const i32 key = font_cache_key(font);
++    const i32 key = font_cache_key(font) | (pixel_scale << 16);
+     std::scoped_lock lock(mutex);
+     const auto iterator = cache.find(key);
+     if (iterator != cache.end()) {
+         return iterator->second;
+     }
+-    auto created = create_font(font);
++    auto created = create_font(font, pixel_scale);
+     if (created) {
+         cache.emplace(key, created);
+     }
+@@ -758,7 +774,7 @@
+ [[nodiscard]] std::optional<i32> core_text_width(
+     const Font& font,
+     std::span<const char32_t> text) noexcept {
+-    auto resource = cached_font(font);
++    auto resource = cached_font(font, 1);
+     if (!resource) {
+         return std::nullopt;
+     }
+@@ -786,19 +802,20 @@
+     i32 top,
+     Pixel color,
+     const Rect& clip) {
+-    auto resource = cached_font(font);
++    const i32 scale = target.pixel_scale();
++    auto resource = cached_font(font, scale);
+     if (!resource) {
+         return fail(ErrorCode::unsupported_feature,
+                     "CoreText fallback font could not be created");
+     }
+-    if (auto cached = cached_core_text_mask(font, text)) {
++    const i32 padding = kCoreTextFallbackPadding * scale;
++    if (auto cached = cached_core_text_mask(font, text, scale)) {
+         return composite_text_mask(
+             target,
+             cached->mask,
+             cached->width,
+-            static_cast<i64>(x) + cached->minimum_x -
+-                kCoreTextFallbackPadding,
+-            top,
++            static_cast<i64>(x) * scale + cached->minimum_x - padding,
++            static_cast<i64>(top) * scale,
+             color,
+             clip);
+     }
+@@ -841,7 +858,7 @@
+ 
+     const i64 full_mask_width =
+         static_cast<i64>(maximum_x) - minimum_x +
+-        kCoreTextFallbackPadding * 2LL;
++        static_cast<i64>(padding) * 2LL;
+     if (full_mask_width <= 0 ||
+         full_mask_width > static_cast<i64>(std::numeric_limits<i32>::max())) {
+         CFRelease(line);
+@@ -849,13 +866,14 @@
+                     "CoreText fallback mask width overflows");
+     }
+ 
++    const i32 mask_height = kPhoneMEFontHeight * scale;
+     const bool cacheable_mask =
+         text.size() <= kCoreTextMaskCacheMaximumCodePoints &&
+         full_mask_width <= kCoreTextMaskCacheMaximumWidth;
+     if (cacheable_mask) {
+         const i32 mask_width = static_cast<i32>(full_mask_width);
+         const usize width_value = static_cast<usize>(mask_width);
+-        constexpr usize height_value = static_cast<usize>(kPhoneMEFontHeight);
++        const usize height_value = static_cast<usize>(mask_height);
+         if (width_value <= std::numeric_limits<usize>::max() / height_value) {
+             auto cached = std::make_shared<CachedCoreTextMask>();
+             cached->minimum_x = minimum_x;
+@@ -881,20 +899,19 @@
+                     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
+                     CGContextSetTextPosition(
+                         context,
++                        static_cast<CGFloat>(padding - minimum_x),
+                         static_cast<CGFloat>(
+-                            kCoreTextFallbackPadding - minimum_x),
+-                        kCoreTextFallbackBaselineFromBottom);
++                            kCoreTextFallbackBaselineFromBottom * scale));
+                     CTLineDraw(line, context);
+                     CGContextRelease(context);
+                     CFRelease(line);
+-                    cache_core_text_mask(font, text, cached);
++                    cache_core_text_mask(font, text, cached, scale);
+                     return composite_text_mask(
+                         target,
+                         cached->mask,
+                         cached->width,
+-                        static_cast<i64>(x) + minimum_x -
+-                            kCoreTextFallbackPadding,
+-                        top,
++                        static_cast<i64>(x) * scale + minimum_x - padding,
++                        static_cast<i64>(top) * scale,
+                         color,
+                         clip);
+                 }
+@@ -903,18 +920,19 @@
+     }
+ 
+     const Rect target_clip = intersect(clip, target_bounds(target));
+-    const i64 full_left = static_cast<i64>(x) + minimum_x -
+-                          kCoreTextFallbackPadding;
++    const i64 clip_left = static_cast<i64>(target_clip.x) * scale;
++    const i64 clip_top = static_cast<i64>(target_clip.y) * scale;
++    const i64 clip_right =
++        clip_left + static_cast<i64>(target_clip.width) * scale;
++    const i64 clip_bottom =
++        clip_top + static_cast<i64>(target_clip.height) * scale;
++    const i64 full_left = static_cast<i64>(x) * scale + minimum_x - padding;
+     const i64 full_right = full_left + full_mask_width;
+-    const i64 full_top = top;
+-    const i64 full_bottom = full_top + kPhoneMEFontHeight;
+-    const i64 clip_right = static_cast<i64>(target_clip.x) +
+-                           target_clip.width;
+-    const i64 clip_bottom = static_cast<i64>(target_clip.y) +
+-                            target_clip.height;
+-    const i64 visible_left = std::max<i64>(target_clip.x, full_left);
++    const i64 full_top = static_cast<i64>(top) * scale;
++    const i64 full_bottom = full_top + mask_height;
++    const i64 visible_left = std::max<i64>(clip_left, full_left);
+     const i64 visible_right = std::min<i64>(clip_right, full_right);
+-    const i64 visible_top = std::max<i64>(target_clip.y, full_top);
++    const i64 visible_top = std::max<i64>(clip_top, full_top);
+     const i64 visible_bottom = std::min<i64>(clip_bottom, full_bottom);
+     if (visible_right <= visible_left || visible_bottom <= visible_top) {
+         CFRelease(line);
+@@ -923,7 +941,7 @@
+ 
+     const i32 mask_width = static_cast<i32>(visible_right - visible_left);
+     const usize width_value = static_cast<usize>(mask_width);
+-    constexpr usize height_value = static_cast<usize>(kPhoneMEFontHeight);
++    const usize height_value = static_cast<usize>(mask_height);
+     if (width_value > std::numeric_limits<usize>::max() / height_value) {
+         CFRelease(line);
+         return fail(ErrorCode::overflow,
+@@ -960,9 +978,10 @@
+     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
+     CGContextSetTextPosition(
+         context,
+-        static_cast<CGFloat>(kCoreTextFallbackPadding - minimum_x) -
++        static_cast<CGFloat>(padding - minimum_x) -
+             static_cast<CGFloat>(source_x_offset),
+-        kCoreTextFallbackBaselineFromBottom);
++        static_cast<CGFloat>(
++            kCoreTextFallbackBaselineFromBottom * scale));
+     CTLineDraw(line, context);
+     CGContextRelease(context);
+     CFRelease(line);
+@@ -971,7 +990,7 @@
+                                mask,
+                                mask_width,
+                                visible_left,
+-                               top,
++                               full_top,
+                                color,
+                                clip);
+ }
+@@ -1203,13 +1222,14 @@
+     i64 total_width = 0;
+     usize run_start = 0U;
+     while (run_start < text.size()) {
+-        const bool use_bitmap =
++        const bool use_bitmap = canvas_pixel_scale == 1 &&
+             lookup_glyph(phone_me_font(), text[run_start]) !=
+             kInvalidGlyphIndex;
+         usize run_end = run_start + 1U;
+         while (run_end < text.size() &&
+-               (lookup_glyph(phone_me_font(), text[run_end]) !=
+-                kInvalidGlyphIndex) == use_bitmap) {
++               (canvas_pixel_scale == 1 &&
++                lookup_glyph(phone_me_font(), text[run_end]) !=
++                    kInvalidGlyphIndex) == use_bitmap) {
+             ++run_end;
+         }
+ 
+@@ -1237,13 +1257,14 @@
+     i64 pen_x = x;
+     usize run_start = 0U;
+     while (run_start < text.size()) {
+-        const bool use_bitmap =
++        const bool use_bitmap = canvas_pixel_scale == 1 &&
+             lookup_glyph(phone_me_font(), text[run_start]) !=
+             kInvalidGlyphIndex;
+         usize run_end = run_start + 1U;
+         while (run_end < text.size() &&
+-               (lookup_glyph(phone_me_font(), text[run_end]) !=
+-                kInvalidGlyphIndex) == use_bitmap) {
++               (canvas_pixel_scale == 1 &&
++                lookup_glyph(phone_me_font(), text[run_end]) !=
++                    kInvalidGlyphIndex) == use_bitmap) {
+             ++run_end;
+         }
+ 
+--- a/Core/src/runtime/Runtime.cpp
++++ b/Core/src/runtime/Runtime.cpp
+@@ -19,6 +19,7 @@
+ #include <vector>
+ 
+ #include "phoneme/graphics/Color.hpp"
++#include "phoneme/graphics/CanvasScale.hpp"
+ #include "phoneme/graphics/Graphics.hpp"
+ #include "phoneme/graphics/Image.hpp"
+ #include "phoneme/runtime/CanvasRuntime.hpp"
+@@ -33,6 +34,16 @@
+ #endif
+ 
+ namespace phoneme::runtime {
++
++namespace {
++
++[[nodiscard]] constexpr Dimensions device_dimensions(
++    Dimensions logical) noexcept {
++    return Dimensions {.width = logical.width * canvas_pixel_scale,
++                       .height = logical.height * canvas_pixel_scale};
++}
++
++} // namespace
+ 
+ struct UiTranslationReplayState final {
+     std::mutex mutex;
+@@ -501,8 +512,8 @@
+ 
+     auto target = machine.graphics().image(image_object->bits);
+     if (!target) return std::unexpected(target.error());
+-    if ((*target)->width() != dimensions.width ||
+-        (*target)->height() != dimensions.height) {
++    if ((*target)->logical_width() != dimensions.width ||
++        (*target)->logical_height() != dimensions.height) {
+         return fail(ErrorCode::invalid_state,
+                     "cached Canvas graphics dimensions changed");
+     }
+@@ -550,8 +561,12 @@
+         (void)persistent_cache->release();
+     }
+ 
+-    auto image = graphics::Image::create_mutable(dimensions.width,
+-                                                  dimensions.height);
++    auto image = canvas_pixel_scale > 1
++        ? graphics::Image::create_mutable_scaled(dimensions.width,
++                                                  dimensions.height,
++                                                  canvas_pixel_scale)
++        : graphics::Image::create_mutable(dimensions.width,
++                                          dimensions.height);
+     if (!image) return std::unexpected(image.error());
+ 
+     auto image_root = machine.allocate_pinned_instance(
+@@ -2105,7 +2120,7 @@
+     }
+     if (launch_signal != vm::MidletSignal::destroyed) {
+         application_vm->machine.scheduler().set_host_foreground(true);
+-        auto resized = framebuffer_.resize(dimensions);
++        auto resized = framebuffer_.resize(device_dimensions(dimensions));
+         if (!resized) return fail_start(resized.error());
+         auto foregrounded = application_vm->canvas.set_host_foreground(true);
+         if (!foregrounded) return fail_start(foregrounded.error());
+@@ -2348,7 +2363,7 @@
+     if (!canvas_resized) {
+         return finish_failure(canvas_resized.error(), false);
+     }
+-    auto resized = framebuffer_.resize(dimensions);
++    auto resized = framebuffer_.resize(device_dimensions(dimensions));
+     if (!resized) return finish_failure(resized.error(), false);
+     auto foregrounded = target_vm->canvas.set_host_foreground(true);
+     if (!foregrounded) return finish_failure(foregrounded.error(), false);
+@@ -3127,6 +3142,11 @@
+ }
+ 
+ void Runtime::send_pointer(i32 x, i32 y, i32 action) {
++    if constexpr (canvas_pixel_scale > 1) {
++        // The host sends device pixel coordinates; MIDP expects logical ones.
++        x /= canvas_pixel_scale;
++        y /= canvas_pixel_scale;
++    }
+     {
+         std::unique_lock lock(mutex_);
+         if (!running_ || suspended_) return;
+--- a/Core/src/vm/GraphicsNatives.cpp
++++ b/Core/src/vm/GraphicsNatives.cpp
+@@ -1012,8 +1012,8 @@
+     const i64 source_y = static_cast<i64>(*y) +
+                          bound->context->translate_y;
+     if (source_x < 0 || source_y < 0 ||
+-        source_x + *width > bound->target->width() ||
+-        source_y + *height > bound->target->height()) {
++        source_x + *width > bound->target->logical_width() ||
++        source_y + *height > bound->target->logical_height()) {
+         return fail_java("java/lang/IllegalArgumentException",
+                          std::string(operation) +
+                              " source rectangle is outside the surface");
+@@ -1131,8 +1131,8 @@
+     const i64 source_y = static_cast<i64>(*y) +
+                          bound->context->translate_y;
+     if (source_x < 0 || source_y < 0 ||
+-        source_x + *width > bound->target->width() ||
+-        source_y + *height > bound->target->height()) {
++        source_x + *width > bound->target->logical_width() ||
++        source_y + *height > bound->target->logical_height()) {
+         return fail_java("java/lang/IllegalArgumentException",
+                          std::string(operation) +
+                              " source rectangle is outside the surface");
+@@ -1323,8 +1323,8 @@
+             .graphics_id = bound->graphics_id,
+             .target_image_id = bound->context->target_key,
+             .source_image_id = source_reference->bits,
+-            .source_width = (*source)->width(),
+-            .source_height = (*source)->height(),
++            .source_width = (*source)->logical_width(),
++            .source_height = (*source)->logical_height(),
+             .transform = static_cast<i32>(graphics::Transform::none),
+             .destination_x = *x,
+             .destination_y = *y,
+@@ -2414,7 +2414,7 @@
+             if (!transform) return std::unexpected(transform.error());
+             return status_result(graphics::draw_region(
+                 *bound->target, *bound->context, **source,
+-                0, 0, (*source)->width(), (*source)->height(),
++                0, 0, (*source)->logical_width(), (*source)->logical_height(),
+                 *transform, *x, *y, *anchor));
+         });
+ 
+--- /dev/null
++++ b/Core/include/phoneme/graphics/CanvasScale.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++
++#include "phoneme/base/Types.hpp"
++
++// Canvas supersampling factor.  The MIDP canvas image is allocated at N times
++// the logical LCDUI resolution and every primitive is rendered at that device
++// resolution; the host presents the N-times frame scaled to the screen.  Text
++// is therefore rasterized at N times the logical font size instead of being
++// magnified after the fact (same idea as J2ME-Loader-HD's supersampled canvas).
++#ifndef PHONEME_CANVAS_SCALE
++#define PHONEME_CANVAS_SCALE 2
++#endif
++
++namespace phoneme {
++
++#if defined(PHONEME_WEB)
++inline constexpr i32 canvas_pixel_scale = 1;
++#else
++inline constexpr i32 canvas_pixel_scale = PHONEME_CANVAS_SCALE;
++#endif
++static_assert(canvas_pixel_scale >= 1, "canvas pixel scale must be >= 1");
++
++} // namespace phoneme
+--- /dev/null
++++ b/.github/workflows/build-ipa.yml
+@@ -0,0 +1,99 @@
++﻿name: Build phoneME HD IPA
++
++on:
++  workflow_dispatch:
++    inputs:
++      canvas_scale:
++        description: "Canvas supersampling factor (1 = stock 1x, 2 = HD default, 3 = sharper but slower)"
++        required: false
++        default: "2"
++        type: choice
++        options:
++          - "1"
++          - "2"
++          - "3"
++
++jobs:
++  build:
++    runs-on: macos-latest
++    timeout-minutes: 90
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Show toolchain
++        run: |
++          xcodebuild -version
++          sw_vers
++          df -h /
++
++      - name: Ensure ripgrep
++        run: command -v rg >/dev/null || brew install ripgrep
++
++      - name: Apply canvas scale from workflow input
++        run: |
++          sed -i '' "s/^#define PHONEME_CANVAS_SCALE .*/#define PHONEME_CANVAS_SCALE ${{ inputs.canvas_scale }}/" \
++            Core/include/phoneme/graphics/CanvasScale.hpp
++          grep PHONEME_CANVAS_SCALE Core/include/phoneme/graphics/CanvasScale.hpp
++
++      - name: Cache Core build objects
++        uses: actions/cache@v4
++        with:
++          path: build/core
++          key: core-${{ runner.os }}-s${{ inputs.canvas_scale }}-${{ hashFiles('Core/src/**/*.cpp', 'Core/include/**/*.hpp', 'Core/include/**/*.h', 'Core/Tools/**') }}
++          restore-keys: |
++            core-${{ runner.os }}-s${{ inputs.canvas_scale }}-
++
++      - name: Build C++ Core (arm64, iOS 15+)
++        env:
++          PHONEME_CORE_BUILD_DIR: ${{ github.workspace }}/build/core
++          PHONEME_CORE_OUTPUT: ${{ github.workspace }}/Core/libphoneMECore.a
++          PHONEME_APPLE_SDK: iphoneos
++          IOS_DEPLOYMENT_TARGET: "15.0"
++          PHONEME_ENABLE_DECODED_EXECUTION: "1"
++        run: |
++          set -o pipefail
++          bash Core/Tools/build-iphoneos.sh 2>&1 | tee build/core.log | tail -30
++
++      - name: Build Xcode app (unsigned)
++        run: |
++          set -o pipefail
++          xcodebuild \
++            -project phoneME.xcodeproj \
++            -scheme phoneME \
++            -configuration Release \
++            -sdk iphoneos \
++            -destination 'generic/platform=iOS' \
++            -derivedDataPath build/xcode \
++            PHONEME_SKIP_CORE_REBUILD=1 \
++            CODE_SIGNING_ALLOWED=NO \
++            build 2>&1 | tee build/xcodebuild.log | grep -E "(error:|BUILD SUCCEEDED|BUILD FAILED|\*\* BUILD)" | tail -60
++
++      - name: Package unsigned IPA
++        run: |
++          set -euo pipefail
++          APP="build/xcode/Build/Products/Release-iphoneos/phoneME.app"
++          test -d "$APP"
++          rm -rf out && mkdir -p out/Payload
++          cp -R "$APP" out/Payload/
++          PLIST="out/Payload/phoneME.app/Info.plist"
++          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.3.10-hd${{ inputs.canvas_scale }}" "$PLIST" || true
++          /usr/libexec/PlistBuddy -c "Delete :PhoneMETrollStoreJIT" "$PLIST" >/dev/null 2>&1 || true
++          /usr/libexec/PlistBuddy -c "Add :PhoneMETrollStoreJIT bool true" "$PLIST"
++          /usr/libexec/PlistBuddy -c "Delete :PhoneMEInterpreterOnly" "$PLIST" >/dev/null 2>&1 || true
++          /usr/libexec/PlistBuddy -c "Add :PhoneMEInterpreterOnly bool false" "$PLIST"
++          (cd out && zip -qry "../phoneME-hd-s${{ inputs.canvas_scale }}.ipa" Payload)
++          ls -lh phoneME-hd-s${{ inputs.canvas_scale }}.ipa
++
++      - name: Upload IPA
++        uses: actions/upload-artifact@v4
++        with:
++          name: phoneME-hd-s${{ inputs.canvas_scale }}
++          path: phoneME-hd-s${{ inputs.canvas_scale }}.ipa
++          if-no-files-found: error
++
++      - name: Upload build logs on failure
++        if: failure()
++        uses: actions/upload-artifact@v4
++        with:
++          name: build-logs-${{ github.run_id }}
++          path: build/*.log

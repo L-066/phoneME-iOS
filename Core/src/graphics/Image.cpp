@@ -140,6 +140,27 @@ Result<Image> Image::create_mutable(i32 width, i32 height) {
     return create_mutable_argb(width, height, 0xFFFFFFFFU);
 }
 
+Result<Image> Image::create_mutable_scaled(i32 logical_width,
+                                           i32 logical_height,
+                                           i32 pixel_scale) {
+    if (pixel_scale <= 0) {
+        return fail(ErrorCode::invalid_argument,
+                    "image pixel scale must be positive");
+    }
+    if (logical_width <= 0 || logical_height <= 0 ||
+        logical_width > std::numeric_limits<i32>::max() / pixel_scale ||
+        logical_height > std::numeric_limits<i32>::max() / pixel_scale) {
+        return fail(ErrorCode::overflow,
+                    "scaled image dimensions overflow");
+    }
+    auto scaled = create_mutable_argb(logical_width * pixel_scale,
+                                       logical_height * pixel_scale,
+                                       0xFFFFFFFFU);
+    if (!scaled) return std::unexpected(scaled.error());
+    scaled->pixel_scale_ = pixel_scale;
+    return scaled;
+}
+
 Result<Image> Image::create_mutable_argb(i32 width,
                                          i32 height,
                                          Pixel initial_pixel) {
@@ -305,26 +326,59 @@ void Image::mark_dirty_region(i32 x,
 }
 
 Result<Pixel> Image::pixel(i32 x, i32 y) const {
-    if (x < 0 || y < 0 || x >= width_ || y >= height_) {
+    if (x < 0 || y < 0 || x >= logical_width() || y >= logical_height()) {
         return fail(ErrorCode::out_of_range,
                     "pixel coordinate is outside the image");
     }
-    return pixels_[static_cast<usize>(y) * static_cast<usize>(width_) +
-                   static_cast<usize>(x)];
+    const i32 device_x = x * pixel_scale_;
+    const i32 device_y = y * pixel_scale_;
+    return pixels_[static_cast<usize>(device_y) * static_cast<usize>(width_) +
+                   static_cast<usize>(device_x)];
 }
 
 Status Image::set_pixel(i32 x,
                         i32 y,
                         Pixel pixel_value,
                         bool blend) {
-    return store_pixel(x, y, pixel_value, blend, true);
+    return store_logical_pixel(x, y, pixel_value, blend, true);
 }
 
 Status Image::set_pixel_untracked(i32 x,
                                   i32 y,
                                   Pixel pixel_value,
                                   bool blend) {
-    return store_pixel(x, y, pixel_value, blend, false);
+    return store_logical_pixel(x, y, pixel_value, blend, false);
+}
+
+Status Image::store_logical_pixel(i32 x,
+                                  i32 y,
+                                  Pixel pixel_value,
+                                  bool blend,
+                                  bool track_dirty) {
+    if (!mutable_) {
+        return fail(ErrorCode::invalid_state,
+                    "cannot draw into an immutable image");
+    }
+    if (x < 0 || y < 0 || x >= logical_width() || y >= logical_height()) {
+        return {};
+    }
+    const i32 scale = pixel_scale_ > 0 ? pixel_scale_ : 1;
+    const i32 device_x = x * scale;
+    const i32 device_y = y * scale;
+    for (i32 block_y = 0; block_y < scale; ++block_y) {
+        for (i32 block_x = 0; block_x < scale; ++block_x) {
+            auto stored = store_pixel(device_x + block_x,
+                                      device_y + block_y,
+                                      pixel_value,
+                                      blend,
+                                      false);
+            if (!stored) return stored;
+        }
+    }
+    if (track_dirty) {
+        mark_dirty_region(device_x, device_y, scale, scale);
+    }
+    return {};
 }
 
 Status Image::store_pixel(i32 x,

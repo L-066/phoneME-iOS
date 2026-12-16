@@ -44,6 +44,13 @@ struct ImageRegion final {
 class Image final {
 public:
     static constexpr usize kMaximumDirtyRegions = 8U;
+    // Device-space supersampling: width()/height() are device pixels while
+    // every coordinate passed to set_pixel()/pixel() stays in logical LCDUI
+    // units.  A logical pixel maps to a pixel_scale() x pixel_scale() block.
+    [[nodiscard]] static Result<Image> create_mutable_scaled(
+        i32 logical_width,
+        i32 logical_height,
+        i32 pixel_scale);
     [[nodiscard]] static Result<Image> create_mutable(i32 width,
                                                        i32 height);
     [[nodiscard]] static Result<Image> create_mutable_argb(i32 width,
@@ -67,6 +74,13 @@ public:
 
     [[nodiscard]] i32 width() const noexcept { return width_; }
     [[nodiscard]] i32 height() const noexcept { return height_; }
+    [[nodiscard]] i32 pixel_scale() const noexcept { return pixel_scale_; }
+    [[nodiscard]] i32 logical_width() const noexcept {
+        return pixel_scale_ > 0 ? width_ / pixel_scale_ : width_;
+    }
+    [[nodiscard]] i32 logical_height() const noexcept {
+        return pixel_scale_ > 0 ? height_ / pixel_scale_ : height_;
+    }
     [[nodiscard]] bool is_mutable() const noexcept { return mutable_; }
     [[nodiscard]] ImageAlphaKind alpha_kind() const noexcept {
         return alpha_kind_;
@@ -118,6 +132,11 @@ private:
                                      Pixel pixel,
                                      bool blend,
                                      bool track_dirty);
+    [[nodiscard]] Status store_logical_pixel(i32 x,
+                                             i32 y,
+                                             Pixel pixel,
+                                             bool blend,
+                                             bool track_dirty);
     Image(i32 width,
           i32 height,
           bool mutable_image,
@@ -125,6 +144,7 @@ private:
 
     i32 width_ {0};
     i32 height_ {0};
+    i32 pixel_scale_ {1};
     bool mutable_ {false};
     std::vector<Pixel> pixels_;
     std::vector<Pixel> device_pixels_;

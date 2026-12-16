@@ -2661,7 +2661,9 @@ void register_graphics_natives(NativeMethodRegistry& registry) {
             std::fill((*image)->mutable_pixels().begin(),
                       (*image)->mutable_pixels().end(),
                       device_color);
-            (*image)->mark_dirty_region(0, 0, *width, *height);
+            (*image)->mark_dirty_region(0, 0,
+                                        (*image)->width(),
+                                        (*image)->height());
             return std::optional<Value>(
                 Value::from_reference(*image_object));
         });

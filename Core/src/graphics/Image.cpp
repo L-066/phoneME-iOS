@@ -214,7 +214,8 @@ Result<Image> Image::transformed_region(const Image& source,
                                         i32 height,
                                         Transform transform) {
     if (x < 0 || y < 0 || width <= 0 || height <= 0 ||
-        x > source.width_ - width || y > source.height_ - height) {
+        x > source.logical_width() - width ||
+        y > source.logical_height() - height) {
         return fail(ErrorCode::out_of_range,
                     "image region is outside the source image");
     }
@@ -227,6 +228,7 @@ Result<Image> Image::transformed_region(const Image& source,
     std::vector<Pixel> output(*count, 0U);
     const usize output_width = static_cast<usize>(output_size.width);
     const usize output_height = static_cast<usize>(output_size.height);
+    const i32 source_scale = source.pixel_scale_ > 0 ? source.pixel_scale_ : 1;
     const auto transform_rows = [&](usize row_begin, usize row_end) {
         for (usize destination_y = row_begin;
              destination_y < row_end;
@@ -241,9 +243,9 @@ Result<Image> Image::transformed_region(const Image& source,
                     height,
                     transform);
                 const usize source_index =
-                    static_cast<usize>(y + source_y) *
+                    static_cast<usize>((y + source_y) * source_scale) *
                         static_cast<usize>(source.width_) +
-                    static_cast<usize>(x + source_x);
+                    static_cast<usize>((x + source_x) * source_scale);
                 const usize destination_index =
                     destination_y * output_width + destination_x;
                 output[destination_index] = source.pixels_[source_index];

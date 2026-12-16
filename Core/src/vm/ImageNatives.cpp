@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "GraphicsNativeSupport.hpp"
+#include "phoneme/graphics/CanvasScale.hpp"
 #include "phoneme/graphics/ImageDecoder.hpp"
 #include "phoneme/vm/NativeMethodRegistry.hpp"
 
@@ -41,8 +42,8 @@ void add(NativeMethodRegistry& registry,
 [[nodiscard]] Result<ObjectRef> create_image_object(
     Machine& machine,
     graphics::Image image) {
-    const i32 width = image.width();
-    const i32 height = image.height();
+    const i32 width = image.logical_width();
+    const i32 height = image.logical_height();
     const bool mutable_image = image.is_mutable();
     auto object = machine.class_states().allocate_instance(
         machine.heap(), "javax/microedition/lcdui/Image");
@@ -229,7 +230,13 @@ void register_image_natives(NativeMethodRegistry& registry) {
             auto height = int_argument(arguments, 1U, "Image.createImage");
             if (!width) return std::unexpected(width.error());
             if (!height) return std::unexpected(height.error());
-            auto image = graphics::Image::create_mutable(*width, *height);
+            const i32 requested_scale =
+                canvas_pixel_scale > 3 ? 3 : canvas_pixel_scale;
+            auto image = requested_scale > 1
+                ? graphics::Image::create_mutable_scaled(*width,
+                                                         *height,
+                                                         requested_scale)
+                : graphics::Image::create_mutable(*width, *height);
             if (!image) return graphics_error(image.error());
             auto object = create_image_object(machine, std::move(*image));
             if (!object) return std::unexpected(object.error());
@@ -337,8 +344,35 @@ void register_image_natives(NativeMethodRegistry& registry) {
             }
             auto source = image_payload(machine, *source_reference);
             if (!source) return std::unexpected(source.error());
-            auto copy = graphics::Image::create_immutable(
-                (*source)->width(), (*source)->height(), (*source)->pixels());
+            std::vector<graphics::Pixel> copied;
+            i32 copy_width = (*source)->logical_width();
+            i32 copy_height = (*source)->logical_height();
+            const i32 source_scale = (*source)->pixel_scale();
+            if (source_scale <= 1) {
+                copy_width = (*source)->width();
+                copy_height = (*source)->height();
+                copied.assign((*source)->pixels().begin(),
+                              (*source)->pixels().end());
+            } else {
+                const auto& source_pixels = (*source)->pixels();
+                const usize source_stride =
+                    static_cast<usize>((*source)->width());
+                copied.resize(static_cast<usize>(copy_width) *
+                              static_cast<usize>(copy_height));
+                for (i32 row = 0; row < copy_height; ++row) {
+                    for (i32 column = 0; column < copy_width; ++column) {
+                        copied[static_cast<usize>(row) *
+                                   static_cast<usize>(copy_width) +
+                               static_cast<usize>(column)] =
+                            source_pixels[
+                                static_cast<usize>(row * source_scale) *
+                                    source_stride +
+                                static_cast<usize>(column * source_scale)];
+                    }
+                }
+            }
+            auto copy = graphics::Image::create_immutable_owned(
+                copy_width, copy_height, std::move(copied));
             if (!copy) return graphics_error(copy.error());
             auto object = create_image_object(machine, std::move(*copy));
             if (!object) return std::unexpected(object.error());
@@ -421,7 +455,7 @@ void register_image_natives(NativeMethodRegistry& registry) {
             if (!image_reference) return std::unexpected(image_reference.error());
             auto image = image_payload(machine, *image_reference);
             if (!image) return std::unexpected(image.error());
-            return std::optional<Value>(Value::from_int((*image)->width()));
+            return std::optional<Value>(Value::from_int((*image)->logical_width()));
         });
 
     add(registry, owner, "getHeight", "()I",
@@ -431,7 +465,7 @@ void register_image_natives(NativeMethodRegistry& registry) {
             if (!image_reference) return std::unexpected(image_reference.error());
             auto image = image_payload(machine, *image_reference);
             if (!image) return std::unexpected(image.error());
-            return std::optional<Value>(Value::from_int((*image)->height()));
+            return std::optional<Value>(Value::from_int((*image)->logical_height()));
         });
 
     add(registry, owner, "isMutable", "()Z",
@@ -500,8 +534,8 @@ void register_image_natives(NativeMethodRegistry& registry) {
                                  "getRGB scanlength overlaps source rows");
             }
             if (*y < 0 || *x < 0 ||
-                wrapping_add(*x, *width) > (*image)->width() ||
-                wrapping_add(*y, *height) > (*image)->height()) {
+                wrapping_add(*x, *width) > (*image)->logical_width() ||
+                wrapping_add(*y, *height) > (*image)->logical_height()) {
                 return fail_java("java/lang/IllegalArgumentException",
                                  "getRGB source region is outside the image");
             }
@@ -592,8 +626,8 @@ void register_image_natives(NativeMethodRegistry& registry) {
                                  "Image.setRGB requires a mutable image");
             }
             if (*width < 0 || *height < 0 || *x < 0 || *y < 0 ||
-                static_cast<i64>(*x) + *width > (*image)->width() ||
-                static_cast<i64>(*y) + *height > (*image)->height()) {
+                static_cast<i64>(*x) + *width > (*image)->logical_width() ||
+                static_cast<i64>(*y) + *height > (*image)->logical_height()) {
                 return fail_java("java/lang/IllegalArgumentException",
                                  "setRGB destination region is outside the image");
             }
@@ -621,21 +655,37 @@ void register_image_natives(NativeMethodRegistry& registry) {
                 return fail_java("java/lang/ArrayIndexOutOfBoundsException",
                                  "setRGB source slice exceeds int[]");
             }
+            const i32 pixel_scale = (*image)->pixel_scale();
             auto destination_pixels = (*image)->mutable_pixels();
             const usize image_width = static_cast<usize>((*image)->width());
             for (i32 row = 0; row < *height; ++row) {
                 const i64 source_row = static_cast<i64>(*offset) +
                     static_cast<i64>(row) * *scan_length;
-                const usize destination_row =
-                    static_cast<usize>(*y + row) * image_width +
-                    static_cast<usize>(*x);
                 for (i32 column = 0; column < *width; ++column) {
-                    destination_pixels[destination_row +
-                                       static_cast<usize>(column)] =
+                    const graphics::Pixel value =
                         (*pixels)[static_cast<usize>(source_row + column)];
+                    const usize device_row =
+                        static_cast<usize>((*y + row) * pixel_scale) *
+                        image_width;
+                    const usize device_column =
+                        static_cast<usize>((*x + column) * pixel_scale);
+                    for (i32 block_row = 0; block_row < pixel_scale;
+                         ++block_row) {
+                        for (i32 block_column = 0;
+                             block_column < pixel_scale; ++block_column) {
+                            destination_pixels[
+                                device_row +
+                                static_cast<usize>(block_row) * image_width +
+                                device_column +
+                                static_cast<usize>(block_column)] = value;
+                        }
+                    }
                 }
             }
-            (*image)->mark_dirty_region(*x, *y, *width, *height);
+            (*image)->mark_dirty_region(*x * pixel_scale,
+                                        *y * pixel_scale,
+                                        *width * pixel_scale,
+                                        *height * pixel_scale);
             return std::optional<Value> {};
         });
 }

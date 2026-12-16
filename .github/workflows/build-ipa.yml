@@ -113,7 +113,7 @@ jobs:
           PLIST="out/Payload/phoneME.app/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.3.10-hd${{ inputs.canvas_scale }}" "$PLIST" || true
           /usr/libexec/PlistBuddy -c "Delete :PhoneMETrollStoreJIT" "$PLIST" >/dev/null 2>&1 || true
-          /usr/libexec/PlistBuddy -c "Add :PhoneMETrollStoreJIT bool true" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :PhoneMETrollStoreJIT bool false" "$PLIST"
           /usr/libexec/PlistBuddy -c "Delete :PhoneMEInterpreterOnly" "$PLIST" >/dev/null 2>&1 || true
           /usr/libexec/PlistBuddy -c "Add :PhoneMEInterpreterOnly bool false" "$PLIST"
           (cd out && zip -qry "../phoneME-hd-s${{ inputs.canvas_scale }}.ipa" Payload)
